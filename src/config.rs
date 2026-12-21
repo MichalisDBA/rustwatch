@@ -18,7 +18,7 @@ fn default_true() -> bool {
 }
 
 // Top-level rustwatch configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub watch: Vec<WatchRule>,
@@ -34,7 +34,7 @@ pub struct Config {
 }
 
 // Per-directory watch rule.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchRule {
     pub path: PathBuf,
@@ -54,6 +54,23 @@ pub struct WatchRule {
     pub scanners: Vec<String>,
 }
 
+impl std::fmt::Debug for Config {
+    // Redacted debug output avoids printing webhook URLs/headers/secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("watch_count", &self.watch.len())
+            .field("log_file", &self.log_file)
+            .field("webhook_enabled", &self.webhook_enabled)
+            .field(
+                "webhook_url",
+                &self.webhook_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("webhook_headers", &self.webhook_headers.len())
+            .field("max_scan_bytes", &self.max_scan_bytes)
+            .finish()
+    }
+}
+
 impl Config {
     // Read, parse, and validate a configuration file.
     pub fn from_path(path: &Path) -> Result<Self, String> {
@@ -65,9 +82,15 @@ impl Config {
 
     // Parse JSON text and run validation.
     pub fn from_json(raw: &str) -> Result<Self, String> {
-        // Deserialize into typed config; unknown fields are rejected by serde.
-        let config: Self =
-            serde_json::from_str(raw).map_err(|err| format!("invalid config JSON: {err}"))?;
+        // Deserialize into typed config with safe, non-echoing error details.
+        let config: Self = serde_json::from_str(raw).map_err(|err| {
+            format!(
+                "invalid config JSON at line {}, column {} ({:?})",
+                err.line(),
+                err.column(),
+                err.classify()
+            )
+        })?;
         // Enforce semantic constraints before use.
         config.validate()?;
         Ok(config)
@@ -425,6 +448,22 @@ mod tests {
             "\"log_file\": \"/tmp/x.jsonl\", \"max_scan_bytes\": 18446744073709551615",
         );
         assert!(Config::from_json(&huge).is_err());
+        fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn wrong_type_errors_do_not_echo_supplied_secrets() {
+        // Type errors must retain location/class without dumping raw values.
+        let dir = temp_dir("redact-type");
+        let token = "SYNTHETIC_REVIEW_VALUE_123";
+        let base = minimal_json(&dir, "");
+        let wrong = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            &format!("\"log_file\": \"/tmp/x.jsonl\", \"webhook_headers\": \"{token}\""),
+        );
+        let err = Config::from_json(&wrong).expect_err("wrong type rejected");
+        assert!(err.contains("invalid config JSON"));
+        assert!(err.contains("line"));
+        assert!(!err.contains(token));
         fs::remove_dir_all(dir).ok();
     }
 }

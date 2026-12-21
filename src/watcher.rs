@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::event::new_event;
+use crate::event::new_event_for_path;
 use crate::logger::Logger;
 use crate::matcher::PathMatcher;
 use crate::scanner::{self, magic, FileContext, Scanner};
@@ -21,12 +21,18 @@ use crate::webhook::AlertSender;
 const PENDING_MAX_AGE: Duration = Duration::from_secs(86_400);
 // Cap pending new-file state to bound memory during churn.
 const PENDING_MAX_ENTRIES: usize = 50_000;
+// Limit whole-map pending-state sweeps to once per minute.
+const PENDING_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+// Re-warn about pending capacity at most once per minute.
+const PENDING_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
-// One watched directory mapped to its owning rule.
+// One watched directory mapped to its owning rule and identity.
 #[derive(Debug, Clone)]
 struct WatchTarget {
     dir: PathBuf,
     rule_idx: usize,
+    dev: u64,
+    ino: u64,
 }
 
 // Result of a bounded file read for content scanning.
@@ -36,6 +42,147 @@ enum BoundedRead {
     TooLarge(u64),
     Unsupported,
     Vanished,
+}
+
+// Outcome of tracking a newly created path.
+enum TrackOutcome {
+    Tracked { recovered: Option<u64> },
+    Existing,
+    Rejected { should_warn: bool },
+}
+
+// Bounded, time-pruned pending new-file tracker.
+struct PendingFiles {
+    entries: HashMap<(usize, PathBuf), Instant>,
+    max_entries: usize,
+    max_age: Duration,
+    prune_interval: Duration,
+    last_prune: Instant,
+    rejected_since_recovery: u64,
+    last_warning: Option<Instant>,
+}
+
+impl PendingFiles {
+    // Create a tracker with production limits.
+    fn new(now: Instant) -> Self {
+        // Use production constants for the live watcher.
+        Self::with_limits(
+            now,
+            PENDING_MAX_ENTRIES,
+            PENDING_MAX_AGE,
+            PENDING_PRUNE_INTERVAL,
+        )
+    }
+
+    // Create a tracker with explicit limits for tests.
+    fn with_limits(
+        now: Instant,
+        max_entries: usize,
+        max_age: Duration,
+        prune_interval: Duration,
+    ) -> Self {
+        // Initialize empty bounded state.
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            max_age,
+            prune_interval,
+            last_prune: now,
+            rejected_since_recovery: 0,
+            last_warning: None,
+        }
+    }
+
+    // Track a path; existing keys are handled before capacity rejection.
+    fn track(&mut self, key: (usize, PathBuf), now: Instant) -> TrackOutcome {
+        // Existing keys stay tracked without consuming capacity.
+        if let Some(seen) = self.entries.get_mut(&key) {
+            if now.duration_since(*seen) < self.max_age {
+                return TrackOutcome::Existing;
+            }
+            // Expired existing key is refreshed explicitly.
+            *seen = now;
+            return TrackOutcome::Existing;
+        }
+        // Sweep expired entries only at the configured interval.
+        if now.duration_since(self.last_prune) >= self.prune_interval {
+            self.entries
+                .retain(|_, seen| now.duration_since(*seen) < self.max_age);
+            self.last_prune = now;
+        }
+        // Capacity rejection counts entries and rate-limits warnings.
+        if self.entries.len() >= self.max_entries {
+            self.rejected_since_recovery = self.rejected_since_recovery.saturating_add(1);
+            let should_warn = self
+                .last_warning
+                .map(|last| now.duration_since(last) >= PENDING_WARNING_INTERVAL)
+                .unwrap_or(true);
+            if should_warn {
+                self.last_warning = Some(now);
+            }
+            return TrackOutcome::Rejected { should_warn };
+        }
+        // Insert new key and report any rejected count recovery summary.
+        self.entries.insert(key, now);
+        let recovered = if self.rejected_since_recovery > 0 {
+            let count = self.rejected_since_recovery;
+            self.rejected_since_recovery = 0;
+            Some(count)
+        } else {
+            None
+        };
+        TrackOutcome::Tracked { recovered }
+    }
+
+    // Remove a pending key, returning its start time.
+    fn remove(&mut self, key: &(usize, PathBuf)) -> Option<Instant> {
+        // Remove exact rule/path entry.
+        self.entries.remove(key)
+    }
+
+    // Clear all pending entries on queue overflow.
+    fn clear(&mut self) {
+        // Drop stale new-file timestamps after event loss.
+        self.entries.clear();
+    }
+
+    // Remove pending entries beneath a lost/moved directory for one rule.
+    fn clear_under(&mut self, rule_idx: usize, dir: &Path) {
+        // Retain only entries outside the invalidated subtree.
+        self.entries
+            .retain(|(idx, path), _| !(*idx == rule_idx && path.starts_with(dir)));
+    }
+
+    // Rebase pending paths when a watched parent directory is renamed.
+    fn rebase(&mut self, old_dir: &Path, new_dir: &Path, rule_idx: usize) {
+        // Collect rebased entries while preserving start times.
+        let mut rebased = Vec::new();
+        self.entries.retain(|(idx, path), seen| {
+            if *idx == rule_idx {
+                if let Ok(rel) = path.strip_prefix(old_dir) {
+                    let new_path = if rel.as_os_str().is_empty() {
+                        new_dir.to_path_buf()
+                    } else {
+                        new_dir.join(rel)
+                    };
+                    rebased.push(((rule_idx, new_path), *seen));
+                    return false;
+                }
+            }
+            true
+        });
+        // Merge collisions by keeping the earliest start time.
+        for (key, seen) in rebased {
+            self.entries
+                .entry(key)
+                .and_modify(|existing| {
+                    if seen < *existing {
+                        *existing = seen;
+                    }
+                })
+                .or_insert(seen);
+        }
+    }
 }
 
 // Main watcher state: config, inotify instance, watch map, and output sinks.
@@ -48,9 +195,7 @@ pub struct Watcher {
     matchers: Vec<PathMatcher>,
     scanners: Vec<Vec<&'static dyn Scanner>>,
     canonical_roots: Vec<PathBuf>,
-    pending_new_files: HashMap<(usize, PathBuf), Instant>,
-    last_pending_prune: Instant,
-    last_pending_warning: Option<Instant>,
+    pending: PendingFiles,
 }
 
 impl Watcher {
@@ -66,7 +211,15 @@ impl Watcher {
         let scanners = config
             .watch
             .iter()
-            .map(|rule| scanner::resolve(&rule.effective_scanners()))
+            .map(|rule| {
+                let names = rule.effective_scanners();
+                // Keep explicitly disabled inspection disabled instead of resolving defaults.
+                if names.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    scanner::resolve(&names)
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let canonical_roots = config
             .watch
@@ -86,9 +239,7 @@ impl Watcher {
             matchers,
             scanners,
             canonical_roots,
-            pending_new_files: HashMap::new(),
-            last_pending_prune: Instant::now(),
-            last_pending_warning: None,
+            pending: PendingFiles::new(Instant::now()),
         };
         // Register every watch root (recursively when requested).
         watcher.setup_watches()?;
@@ -136,10 +287,20 @@ impl Watcher {
                         continue;
                     }
                 };
-                for entry in entries.flatten() {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            // Iterator errors are reported against the parent directory.
+                            eprintln!("rustwatch: cannot read entry in {}: {err}", dir.display());
+                            self.emit_coverage_lost(&dir, "directory_entry_unreadable");
+                            continue;
+                        }
+                    };
                     let file_type = match entry.file_type() {
                         Ok(file_type) => file_type,
-                        Err(_) => {
+                        Err(err) => {
+                            eprintln!("rustwatch: cannot stat entry in {}: {err}", dir.display());
                             self.emit_coverage_lost(&dir, "directory_entry_unreadable");
                             continue;
                         }
@@ -155,14 +316,19 @@ impl Watcher {
 
     // Add one inotify watch and keep one current path per rule/descriptor.
     fn add_dir_watch(&mut self, dir: &Path, rule_idx: usize) -> Result<(), String> {
-        // Watch create/move-in/close-write events only.
-        let mask = WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::CLOSE_WRITE;
+        // Watch file events plus root self-move detection.
+        let mask =
+            WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::CLOSE_WRITE | WatchMask::MOVE_SELF;
         let wd = self
             .inotify
             .watches()
             .add(dir, mask)
             .map_err(|err| format!("watch {}: {err}", dir.display()))?;
-        // Rebase stale paths if this descriptor was already mapped for this rule.
+        // Capture directory identity to reject stale moved-out events.
+        let meta = fs::metadata(dir).map_err(|err| format!("metadata {}: {err}", dir.display()))?;
+        let dev = meta.dev();
+        let ino = meta.ino();
+        // Rebase stale paths/pending keys if this descriptor was mapped for this rule.
         let previous = self
             .targets
             .get(&wd)
@@ -177,16 +343,20 @@ impl Watcher {
         let targets = self.targets.entry(wd).or_default();
         if let Some(existing) = targets.iter_mut().find(|t| t.rule_idx == rule_idx) {
             existing.dir = dir.to_path_buf();
+            existing.dev = dev;
+            existing.ino = ino;
         } else {
             targets.push(WatchTarget {
                 dir: dir.to_path_buf(),
                 rule_idx,
+                dev,
+                ino,
             });
         }
         Ok(())
     }
 
-    // Rewrite mapped paths for a rule after a watched directory rename.
+    // Rewrite mapped paths and pending keys after a watched directory rename.
     fn rebase_watch_paths(&mut self, old_dir: &Path, new_dir: &Path, rule_idx: usize) {
         // Update every rule target beneath the renamed directory.
         for targets in self.targets.values_mut() {
@@ -203,6 +373,8 @@ impl Watcher {
                 }
             }
         }
+        // Keep pending create keys aligned with rebased directory paths.
+        self.pending.rebase(old_dir, new_dir, rule_idx);
     }
 
     // Blocking event loop: read inotify events and dispatch them.
@@ -216,9 +388,24 @@ impl Watcher {
                 .read_events_blocking(&mut buffer)
                 .map_err(|err| format!("inotify read failed: {err}"))?;
             for event in events {
+                // Self-move on a configured root means path identity was lost.
+                if event.mask.contains(EventMask::MOVE_SELF) {
+                    let targets = self.targets.get(&event.wd).cloned().unwrap_or_default();
+                    if let Some(root) = targets
+                        .iter()
+                        .find(|t| self.config.watch[t.rule_idx].path == t.dir)
+                    {
+                        let path = root.dir.clone();
+                        let rule_idx = root.rule_idx;
+                        self.pending.clear_under(rule_idx, &path);
+                        self.emit_coverage_lost(&path, "root_moved");
+                        return Err(format!("watched root moved: {}", path.display()));
+                    }
+                    continue;
+                }
                 // Overflow means missed events; warn and clear pending state.
                 if event.mask.contains(EventMask::Q_OVERFLOW) {
-                    self.pending_new_files.clear();
+                    self.pending.clear();
                     eprintln!("rustwatch: inotify queue overflow; events may be missed");
                     self.emit_coverage_lost(Path::new(""), "inotify_queue_overflow");
                     continue;
@@ -231,11 +418,15 @@ impl Watcher {
                         .iter()
                         .find(|t| self.config.watch[t.rule_idx].path == t.dir)
                     {
-                        return Err(format!("watched root lost: {}", root_lost.dir.display()));
+                        let path = root_lost.dir.clone();
+                        let rule_idx = root_lost.rule_idx;
+                        self.pending.clear_under(rule_idx, &path);
+                        self.emit_coverage_lost(&path, "root_lost");
+                        return Err(format!("watched root lost: {}", path.display()));
                     }
                     // Subdirectory loss is reported and stale pending state cleared.
                     for target in lost {
-                        self.clear_pending_under(target.rule_idx, &target.dir);
+                        self.pending.clear_under(target.rule_idx, &target.dir);
                         self.emit_coverage_lost(&target.dir, "watch_invalidated");
                     }
                     continue;
@@ -251,6 +442,11 @@ impl Watcher {
                 }
                 // Process the event for every rule watching this directory.
                 for target in targets {
+                    // Verify directory identity before attributing an event.
+                    if !target_is_current(&target) {
+                        self.retire_target(&event.wd, &target);
+                        continue;
+                    }
                     let path = target.dir.join(name);
                     // New directories are watched recursively when configured.
                     if event.mask.contains(EventMask::ISDIR) {
@@ -273,6 +469,23 @@ impl Watcher {
                 }
             }
         }
+    }
+
+    // Retire a rule target whose directory identity no longer matches.
+    fn retire_target(&mut self, wd: &WatchDescriptor, target: &WatchTarget) {
+        // Remove only this rule from the descriptor; keep other rules intact.
+        let mut remove_wd = false;
+        if let Some(targets) = self.targets.get_mut(wd) {
+            targets.retain(|t| t.rule_idx != target.rule_idx);
+            remove_wd = targets.is_empty();
+        }
+        if remove_wd {
+            self.targets.remove(wd);
+            let _ = self.inotify.watches().remove(wd.clone());
+        }
+        // Clear stale pending state and report loss of this subtree.
+        self.pending.clear_under(target.rule_idx, &target.dir);
+        self.emit_coverage_lost(&target.dir, "watch_invalidated");
     }
 
     // Handle create/move-in/close-write events for one file and rule.
@@ -302,11 +515,7 @@ impl Watcher {
 
         // Close of a writable file: handle initial close of new files or later modifications.
         if mask.contains(EventMask::CLOSE_WRITE) {
-            if self
-                .pending_new_files
-                .remove(&(rule_idx, path.clone()))
-                .is_some()
-            {
+            if self.pending.remove(&(rule_idx, path.clone())).is_some() {
                 // Initial close of a newly created file: content-scan if configured.
                 if scans_on_initial_close(inspect_new) {
                     self.scan_file(&path, rule_idx);
@@ -328,15 +537,8 @@ impl Watcher {
     ) {
         // Filename matches emit a dedicated modification event.
         if let Some(reason) = self.matchers[rule_idx].match_path(path) {
-            let size = fs::metadata(path).ok().map(|meta| meta.len());
-            let event = new_event(
-                "file_modified",
-                &path.to_string_lossy(),
-                vec![reason],
-                size,
-                None,
-                None,
-            );
+            let size = regular_file_size(path);
+            let event = new_event_for_path("file_modified", path, vec![reason], size, None, None);
             self.emit(event);
         }
         // Optional content scan for modified files.
@@ -347,68 +549,45 @@ impl Watcher {
 
     // Emit a filename-match event with best-effort size metadata.
     fn emit_filename_match(&mut self, path: &Path, reason: String) {
-        // Stat is best-effort; failure leaves size unset.
-        let size = fs::metadata(path).ok().map(|meta| meta.len());
-        let event = new_event(
-            "filename_match",
-            &path.to_string_lossy(),
-            vec![reason],
-            size,
-            None,
-            None,
-        );
+        // No-follow size reporting matches content-scan policy.
+        let size = regular_file_size(path);
+        let event = new_event_for_path("filename_match", path, vec![reason], size, None, None);
         self.emit(event);
     }
 
     // Track a newly created path with bounded size and expiry.
     fn track_pending(&mut self, rule_idx: usize, path: PathBuf) {
-        // Prune expired entries periodically or when approaching the cap.
-        let now = Instant::now();
-        if now.duration_since(self.last_pending_prune) >= Duration::from_secs(60)
-            || self.pending_new_files.len() >= PENDING_MAX_ENTRIES
-        {
-            let before = self.pending_new_files.len();
-            self.pending_new_files
-                .retain(|_, seen| now.duration_since(*seen) < PENDING_MAX_AGE);
-            let expired = before.saturating_sub(self.pending_new_files.len());
-            self.last_pending_prune = now;
-            if expired > 0 {
-                eprintln!("rustwatch: expired {expired} pending new-file entries");
-                self.emit_coverage_lost(Path::new(""), "pending_entries_expired");
+        // Delegate bounded tracking and translate outcomes to diagnostics.
+        match self.pending.track((rule_idx, path.clone()), Instant::now()) {
+            TrackOutcome::Tracked { recovered } => {
+                if let Some(count) = recovered {
+                    eprintln!(
+                        "rustwatch: pending new-file tracking recovered; {count} creations were not tracked"
+                    );
+                    self.emit_coverage_lost(
+                        Path::new(""),
+                        &format!("pending_limit_recovered:{count}"),
+                    );
+                }
+            }
+            TrackOutcome::Existing => {}
+            TrackOutcome::Rejected { should_warn } => {
+                if should_warn {
+                    eprintln!(
+                        "rustwatch: pending new-file limit reached; content scan may skip a close"
+                    );
+                    self.emit_coverage_lost(&path, "pending_limit_reached");
+                }
             }
         }
-        // Capacity limit prevents unbounded pending memory under churn.
-        if self.pending_new_files.len() >= PENDING_MAX_ENTRIES {
-            let should_warn = self
-                .last_pending_warning
-                .map(|last| now.duration_since(last) >= Duration::from_secs(60))
-                .unwrap_or(true);
-            if should_warn {
-                self.last_pending_warning = Some(now);
-                eprintln!(
-                    "rustwatch: pending new-file limit reached; content scan may skip a close"
-                );
-                self.emit_coverage_lost(&path, "pending_limit_reached");
-            }
-            return;
-        }
-        // Record the creation time for later close matching.
-        self.pending_new_files.insert((rule_idx, path), now);
-    }
-
-    // Remove pending entries beneath a lost directory for one rule.
-    fn clear_pending_under(&mut self, rule_idx: usize, dir: &Path) {
-        // Retain only entries outside the invalidated subtree.
-        self.pending_new_files
-            .retain(|(idx, path), _| !(*idx == rule_idx && path.starts_with(dir)));
     }
 
     // Emit an observable coverage-loss event.
     fn emit_coverage_lost(&mut self, path: &Path, reason: &str) {
         // Log and optionally webhook the degraded-coverage state.
-        let event = new_event(
+        let event = new_event_for_path(
             "coverage_lost",
-            &path.to_string_lossy(),
+            path,
             vec![reason.to_string()],
             None,
             None,
@@ -451,9 +630,9 @@ impl Watcher {
         }
         // Emit content findings with hash and sniffed magic type.
         let reasons = findings.iter().map(|finding| finding.label()).collect();
-        let event = new_event(
+        let event = new_event_for_path(
             "content_match",
-            &path.to_string_lossy(),
+            path,
             reasons,
             Some(data.len() as u64),
             Some(sha256_hex(&data)),
@@ -471,6 +650,23 @@ impl Watcher {
         // Webhook delivery is asynchronous and optional.
         self.alerts.send(event);
     }
+}
+
+// Check that a watched directory path still refers to the registered inode.
+fn target_is_current(target: &WatchTarget) -> bool {
+    // Metadata lookup must succeed for the exact directory identity.
+    fs::metadata(&target.dir)
+        .map(|meta| meta.is_dir() && meta.dev() == target.dev && meta.ino() == target.ino)
+        .unwrap_or(false)
+}
+
+// Report no-follow size only for regular files.
+fn regular_file_size(path: &Path) -> Option<u64> {
+    // Reject symlinks and non-regular files for consistent size reporting.
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
 }
 
 // Initial close of a new file scans only when new-file scanning is enabled.
@@ -502,7 +698,7 @@ fn read_limited_file(path: &Path, root: &Path, max_bytes: u64) -> Result<Bounded
     if !canonical.starts_with(root) {
         return Err("path escapes watched root".to_string());
     }
-    // Open without following a final symlink.
+    // Open without following a final symlink or blocking on special files.
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -613,6 +809,7 @@ mod tests {
         fs::remove_dir_all(dir).ok();
         fs::remove_file(outside).ok();
     }
+
     #[test]
     fn policy_matrix_matches_documented_behavior() {
         // Six switch combinations from the developer review table.
@@ -635,5 +832,60 @@ mod tests {
                 "row {inspect_new}/{watch_mods}/{inspect_mod}"
             );
         }
+    }
+
+    #[test]
+    fn pending_tracker_limits_sweeps_and_recovers() {
+        // Tiny tracker proves sweep interval, existing-key and recovery behavior.
+        let t0 = Instant::now();
+        let mut tracker =
+            PendingFiles::with_limits(t0, 2, Duration::from_secs(10), Duration::from_secs(60));
+        assert!(matches!(
+            tracker.track((0, PathBuf::from("a")), t0),
+            TrackOutcome::Tracked { .. }
+        ));
+        assert!(matches!(
+            tracker.track((0, PathBuf::from("b")), t0),
+            TrackOutcome::Tracked { .. }
+        ));
+        // Existing key is handled before capacity rejection.
+        assert!(matches!(
+            tracker.track((0, PathBuf::from("a")), t0 + Duration::from_secs(1)),
+            TrackOutcome::Existing
+        ));
+        // 1000 creates at capacity within the sweep interval are rejected without sweeps.
+        for i in 0..1000 {
+            let outcome = tracker.track(
+                (0, PathBuf::from(format!("x{i}"))),
+                t0 + Duration::from_secs(2),
+            );
+            assert!(matches!(outcome, TrackOutcome::Rejected { .. }));
+        }
+        assert_eq!(tracker.rejected_since_recovery, 1000);
+        // Advancing past sweep interval expires old entries and tracks new keys.
+        let later = t0 + Duration::from_secs(61);
+        match tracker.track((0, PathBuf::from("new")), later) {
+            TrackOutcome::Tracked { recovered } => assert_eq!(recovered, Some(1000)),
+            _ => panic!("expected recovery tracking"),
+        }
+        assert_eq!(tracker.entries.len(), 1);
+    }
+
+    #[test]
+    fn pending_tracker_rebases_keys_across_directory_rename() {
+        // Pending initial-close state follows a renamed parent path.
+        let t0 = Instant::now();
+        let mut tracker = PendingFiles::new(t0);
+        tracker.track(
+            (0, PathBuf::from("/watch/old/report.php")),
+            t0 + Duration::from_secs(1),
+        );
+        tracker.rebase(Path::new("/watch/old"), Path::new("/watch/new"), 0);
+        assert!(tracker
+            .remove(&(0, PathBuf::from("/watch/new/report.php")))
+            .is_some());
+        assert!(tracker
+            .remove(&(0, PathBuf::from("/watch/old/report.php")))
+            .is_none());
     }
 }

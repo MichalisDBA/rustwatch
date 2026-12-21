@@ -11,33 +11,6 @@ const SHEBANGS: &[&[u8]] = &[
     b"#!/usr/local/bin/python",
 ];
 
-// Strong Python-specific import/module patterns.
-const IMPORT_PATTERNS: &[&[u8]] = &[
-    b"import os",
-    b"import sys",
-    b"import subprocess",
-    b"import socket",
-    b"import base64",
-    b"import codecs",
-    b"import marshal",
-    b"import pickle",
-    b"import binascii",
-    b"import pty",
-    b"import ctypes",
-    b"import urllib",
-    b"import requests",
-    b"import paramiko",
-    b"from os import",
-    b"from subprocess import",
-    b"from socket import",
-    b"from base64 import",
-    b"from codecs import",
-    b"from urllib",
-    b"import socket,",
-    b"import os,",
-    b"import subprocess,",
-];
-
 // Dangerous Python API patterns and their finding token names.
 const DANGEROUS_PATTERNS: &[(&str, &[u8])] = &[
     ("os_system", b"os.system("),
@@ -124,7 +97,7 @@ impl Scanner for PythonScanner {
         }
 
         // Detect valid Python import statements without matching JS or prose.
-        let mut has_import = util::contains_any(&lower, IMPORT_PATTERNS);
+        let mut has_import = false;
         let mut has_def = false;
         let mut has_control = false;
         let mut has_print = false;
@@ -457,6 +430,11 @@ mod tests {
         // Prose, JavaScript imports, and random binary do not trigger Python.
         assert!(scan(b"From the team, thanks for visiting.\n").is_empty());
         assert!(scan(b"import App from './app.js';\n").is_empty());
+        assert!(scan(
+            b"import os from \"node:os\";\nexport function read() {\n  return os.platform();\n}\n"
+        )
+        .is_empty());
+        assert!(scan(b"export const active = true;\n").is_empty());
         assert!(scan(b"hello world, this is a normal text file").is_empty());
         assert!(scan(&[0x00, 0xff, 0x10, 0x88, 0x01, 0x02]).is_empty());
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];

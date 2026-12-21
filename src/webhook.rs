@@ -18,8 +18,10 @@ const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 pub struct AlertSender {
     tx: Option<SyncSender<Event>>,
     dropped_full: Arc<AtomicU64>,
+    full_unreported: Arc<AtomicU64>,
     dropped_disconnected: Arc<AtomicU64>,
-    last_warning: Arc<Mutex<Option<Instant>>>,
+    last_full_warning: Arc<Mutex<Option<Instant>>>,
+    last_disconnect_warning: Arc<Mutex<Option<Instant>>>,
 }
 
 impl AlertSender {
@@ -30,15 +32,19 @@ impl AlertSender {
     ) -> Result<Self, String> {
         // Counters/warning state are shared with the sender; worker exits on drop.
         let dropped_full = Arc::new(AtomicU64::new(0));
+        let full_unreported = Arc::new(AtomicU64::new(0));
         let dropped_disconnected = Arc::new(AtomicU64::new(0));
-        let last_warning = Arc::new(Mutex::new(None));
+        let last_full_warning = Arc::new(Mutex::new(None));
+        let last_disconnect_warning = Arc::new(Mutex::new(None));
         // No webhook configured: sender becomes a no-op.
         let Some(url) = webhook_url else {
             return Ok(Self {
                 tx: None,
                 dropped_full,
+                full_unreported,
                 dropped_disconnected,
-                last_warning,
+                last_full_warning,
+                last_disconnect_warning,
             });
         };
         // Create a bounded queue and one background delivery thread.
@@ -81,8 +87,10 @@ impl AlertSender {
         Ok(Self {
             tx: Some(tx),
             dropped_full,
+            full_unreported,
             dropped_disconnected,
-            last_warning,
+            last_full_warning,
+            last_disconnect_warning,
         })
     }
 
@@ -93,24 +101,41 @@ impl AlertSender {
             return;
         };
         match tx.try_send(event) {
-            Ok(()) => {}
+            Ok(()) => {
+                // Summarize full-queue drops when delivery succeeds again.
+                let dropped = self.full_unreported.swap(0, Ordering::Relaxed);
+                if dropped > 0 {
+                    eprintln!(
+                        "rustwatch: webhook queue recovered; {dropped} webhook copies were dropped during backlog"
+                    );
+                }
+            }
             Err(TrySendError::Full(_event)) => {
                 // Queue is full: preserve queued events and count the drop.
                 self.dropped_full.fetch_add(1, Ordering::Relaxed);
-                self.warn_throttled("webhook queue full; dropping webhook copy", true);
+                self.full_unreported.fetch_add(1, Ordering::Relaxed);
+                self.warn_throttled(
+                    "webhook queue full; dropping webhook copy",
+                    &self.last_full_warning,
+                    self.dropped_full.load(Ordering::Relaxed),
+                );
             }
             Err(TrySendError::Disconnected(_event)) => {
-                // Worker is gone: distinguish from a full queue.
+                // Worker is gone: report separately from queue congestion.
                 self.dropped_disconnected.fetch_add(1, Ordering::Relaxed);
-                self.warn_throttled("webhook worker disconnected; dropping webhook copy", false);
+                self.warn_throttled(
+                    "webhook worker disconnected; dropping webhook copy",
+                    &self.last_disconnect_warning,
+                    self.dropped_disconnected.load(Ordering::Relaxed),
+                );
             }
         }
     }
 
-    // Print a rate-limited warning for dropped webhook copies.
-    fn warn_throttled(&self, message: &str, full_queue: bool) {
-        // Lock only for the tiny warning interval check.
-        let Ok(mut guard) = self.last_warning.lock() else {
+    // Print a rate-limited warning using a category-specific timer.
+    fn warn_throttled(&self, message: &str, timer: &Arc<Mutex<Option<Instant>>>, count: u64) {
+        // Lock only the category timer for the warning interval check.
+        let Ok(mut guard) = timer.lock() else {
             return;
         };
         let now = Instant::now();
@@ -121,11 +146,6 @@ impl AlertSender {
             return;
         }
         *guard = Some(now);
-        let count = if full_queue {
-            self.dropped_full.load(Ordering::Relaxed)
-        } else {
-            self.dropped_disconnected.load(Ordering::Relaxed)
-        };
         eprintln!("rustwatch: {message} (count: {count})");
     }
 }
@@ -180,8 +200,10 @@ mod tests {
         let sender = AlertSender {
             tx: Some(tx),
             dropped_full: Arc::new(AtomicU64::new(0)),
+            full_unreported: Arc::new(AtomicU64::new(0)),
             dropped_disconnected: Arc::new(AtomicU64::new(0)),
-            last_warning: Arc::new(Mutex::new(None)),
+            last_full_warning: Arc::new(Mutex::new(None)),
+            last_disconnect_warning: Arc::new(Mutex::new(None)),
         };
         sender.send(sample_event());
         sender.send(sample_event());
@@ -191,6 +213,10 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
+        // A successful enqueue after draining reports recovery and clears pending count.
+        sender.send(sample_event());
+        assert_eq!(sender.full_unreported.load(Ordering::Relaxed), 0);
+        assert_eq!(sender.dropped_full.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -201,8 +227,10 @@ mod tests {
         let sender = AlertSender {
             tx: Some(tx),
             dropped_full: Arc::new(AtomicU64::new(0)),
+            full_unreported: Arc::new(AtomicU64::new(0)),
             dropped_disconnected: Arc::new(AtomicU64::new(0)),
-            last_warning: Arc::new(Mutex::new(None)),
+            last_full_warning: Arc::new(Mutex::new(None)),
+            last_disconnect_warning: Arc::new(Mutex::new(None)),
         };
         sender.send(sample_event());
         assert_eq!(sender.dropped_full.load(Ordering::Relaxed), 0);

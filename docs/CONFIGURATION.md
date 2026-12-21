@@ -104,9 +104,12 @@ Controls **whether in-place edits/appends to existing files are noticed**:
 - The initial close of a newly created file is treated as the new-file event, not a modification.
 - A pre-existing file modified after rustwatch starts is caught.
 - Editor “write temp + rename over target” operations generate `IN_MOVED_TO`; those are treated as moved-in files and scanned according to `inspect_new_file_contents` (or modified inspection if enabled).
-- Deletions/metadata-only changes (`chmod`, `chown`) are not watched in v0.4.5.
-- Directory renames within a watched tree rebase mapped paths to the current path (no stale old-path alerts). Populated directories moved in are watched for future events only; existing children are not re-scanned.
-- Coverage degradation emits `coverage_lost` events; losing a configured watch root exits with an error for supervised restart.
+- Deletions/metadata-only changes (`chmod`, `chown`) are not watched in v0.4.6.
+- Directory renames within a watched tree rebase mapped watch paths and pending initial-close keys to the current path (no stale old-path alerts; open-file initial closes keep their policy across parent renames).
+- Populated directories moved in are watched for future events only; existing children are not re-scanned.
+- Configured roots are watched with `IN_MOVE_SELF`; if a configured root is moved or replaced, rustwatch emits a root-specific `coverage_lost` event and exits (non-zero) for supervised restart. Moved-out child directories are retired when their old path identity no longer matches; stale events are ignored and a `coverage_lost` diagnostic is emitted.
+- Ancestor-directory replacement above a configured root is not separately monitored; keep upload/watch roots stable or restart rustwatch after deployment and verify coverage with a harmless marker.
+- Coverage degradation emits `coverage_lost` events; see the runbook table in `docs/USAGE.md`.
 
 ### `inspect_modified_file_contents`
 
@@ -266,7 +269,7 @@ Heuristics can produce false positives/negatives; tune on your data and keep def
 ### Performance notes
 
 - Content scanners run once per completed new/moved-in/modified file only when enabled; no startup or periodic full scans.
-- Scanners work on a single bounded in-memory buffer (`max_scan_bytes`) and lowercase/matching passes are linear; no external processes or decoders are invoked.
+- Input reads are bounded by `max_scan_bytes` (plus one sentinel byte); Python and shell scanners each allocate a lowercase ASCII scratch copy of the bounded input sequentially, so peak memory includes the input plus one scratch buffer. Matching passes are linear; no external processes or decoders are invoked.
 - Modified-file scanning is opt-in (`watch_modifications: true` + `inspect_modified_file_contents: true`); for high-churn directories keep `inspect_modified_file_contents: false` for filename-only alerts or lower `max_scan_bytes`.
 
 ## Events generated
@@ -274,6 +277,7 @@ Heuristics can produce false positives/negatives; tune on your data and keep def
 - `filename_match` — a created/moved-in filename matched `match_extensions` or `match_names`.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched `match_extensions`/`match_names` (requires `watch_modifications: true`).
 - `content_match` — a scanner found PHP/Python/shell/polyglot evidence during content inspection of a new, moved-in, or modified file.
-- `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_watch_failed`, `pending_entries_expired`, `pending_limit_reached`). Loss of a configured watch root terminates with an error so a supervisor can restart it.
+- `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_entry_unreadable`, `directory_watch_failed`, `root_moved`, `root_lost`, `pending_entries_expired`, `pending_limit_reached`, `pending_limit_recovered:<count>`). Global events (`inotify_queue_overflow`, `pending_entries_expired`, recovery) use an empty `path`; root/subtree events carry the affected path. Loss of a configured watch root terminates with an error so a supervisor can restart it.
+- When a path contains non-UTF-8 bytes, events also include `path_bytes_hex` with the raw Unix path bytes (ordinary UTF-8 paths omit the field).
 
-All events are written to `log_file` and optionally posted to `webhook_url` (if enabled and set). Logging flushes the user-space buffer, not `fsync`; recent lines may be lost on OS crash/power loss. Webhook delivery is best effort: the queue holds 256 events, overflow drops webhook copies with a rate-limited warning while JSONL logging continues.
+All events are written to `log_file` and optionally posted to `webhook_url` (if enabled and set). Logging flushes the user-space buffer, not `fsync`; recent lines may be lost on OS crash/power loss. Webhook delivery is best effort: the queue holds 256 events, overflow drops webhook copies with a rate-limited warning while JSONL logging continues; a later successful enqueue summarizes dropped copies, and disconnects use a separate warning timer.

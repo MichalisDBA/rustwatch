@@ -572,3 +572,107 @@ fn tracks_renamed_directories_and_reports_invalidated_watch() {
     // Cleanup temp workspace.
     fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn moved_out_child_stops_emitting_stale_alerts() {
+    // Start watcher with a nested child directory.
+    let root = temp_dir("moved-out");
+    let watched = root.join("watched");
+    fs::create_dir_all(watched.join("child")).expect("dirs");
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{
+            "path": "{}",
+            "recursive": true,
+            "match_extensions": ["php", "flag"],
+            "inspect_new_file_contents": true
+          }}],
+          "log_file": "{}",
+          "max_scan_bytes": 1048576
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("config");
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    wait_watches_ready(&watched, &log_path);
+
+    // Move child outside watched root and write a file there.
+    let retired = root.join("retired");
+    fs::rename(watched.join("child"), &retired).expect("move child");
+    fs::write(retired.join("outside.php"), b"ordinary").expect("write outside");
+    let marker = watched.join(format!("after-{}.flag", std::process::id()));
+    fs::write(&marker, b"").expect("marker");
+    assert!(wait_until(Duration::from_secs(3), || {
+        fs::read_to_string(&log_path)
+            .map(|text| text.contains(&pstr(&marker)))
+            .unwrap_or(false)
+    }));
+    let stale = watched.join("child").join("outside.php");
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    stop_child(child);
+    assert!(
+        !text.contains(&pstr(&stale)),
+        "stale moved-out alert logged"
+    );
+    assert!(
+        text.contains("coverage_lost"),
+        "expected coverage_lost for moved-out child"
+    );
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn replaced_root_exits_with_coverage_diagnostic() {
+    // Start watcher, then rename configured root aside and create replacement.
+    let root = temp_dir("root-replaced");
+    let watched = root.join("watched");
+    fs::create_dir_all(&watched).expect("dirs");
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{ "path": "{}", "match_extensions": ["php", "flag"] }}],
+          "log_file": "{}"
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    wait_watches_ready(&watched, &log_path);
+
+    // Replace root path; watcher must exit for supervised restart.
+    let retired = root.join("retired");
+    fs::rename(&watched, &retired).expect("rename root");
+    fs::create_dir(&watched).expect("replacement root");
+    let exited = wait_until(Duration::from_secs(3), || {
+        child.try_wait().ok().flatten().is_some()
+    });
+    let status = child.try_wait().ok().flatten();
+    if status.is_none() {
+        stop_child(child);
+    }
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(exited, "watcher did not exit after root replacement");
+    assert!(
+        !status.expect("status").success(),
+        "watcher must exit non-zero"
+    );
+    assert!(text.contains("coverage_lost") && text.contains("root_moved"));
+    fs::remove_dir_all(root).ok();
+}

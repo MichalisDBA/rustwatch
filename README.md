@@ -5,7 +5,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.4.5`
+**Current version:** `0.4.6`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,14 +44,14 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.4.5
+# rustwatch 0.4.6
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.4.5-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.4.5-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.4.5-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.4.6-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.4.6-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.4.6-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -121,7 +121,8 @@ Event types:
 - `filename_match` — created/moved-in filename matched an extension or exact name.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched an extension or exact name.
 - `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence in a new, moved-in, or modified file. `magic` is `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
-- `coverage_lost` — watch coverage degraded (inotify queue overflow, invalidated subdirectory watch, unreadable directory, pending-state limit). A lost configured watch root exits with an error for supervised restart.
+- `coverage_lost` — watch coverage degraded (inotify queue overflow, invalidated/moved subdirectory, unreadable directory/entry, root move/loss, pending-state limit). A moved/replaced or lost configured watch root emits `root_moved`/`root_lost` and exits non-zero for supervised restart.
+- Policy: new files are inspected at initial close when `inspect_new_file_contents` is on; moved-in files when either new-file or enabled modification inspection is on; later edits require both modification switches. See `docs/CONFIGURATION.md`.
 
 ## Systemd example (optional)
 

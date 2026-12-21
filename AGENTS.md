@@ -26,19 +26,19 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   - `inspect_modified_file_contents: false` → modification events do not read file contents.
   - `inspect_modified_file_contents: true` → requires `watch_modifications: true`; modified files are scanned once on close-write (up to `max_scan_bytes`).
 - **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE` to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
-- **Bounded/resilient runtime**: content reads open once with `O_NOFOLLOW|O_NONBLOCK`, verify canonical root containment, check regular-file metadata, and read at most `max_scan_bytes + 1`; pending new-file state is capped/TTL-pruned; webhook queue is bounded (`sync_channel` + `try_send`) with dropped-copy counters/rate-limited warnings; URL and headers validated at startup without echoing secrets.
-- **Coverage reporting**: directory renames rebase mapped paths to one current path per rule; watch invalidation/unreadable dirs/overflow emit `coverage_lost` events; loss of a configured root exits with an error for supervised restart. Directory renames within watched trees update descendants; populated incoming directories only generate future events (no subtree scan).
+- **Bounded/resilient runtime**: content reads open once with `O_NOFOLLOW|O_NONBLOCK`, verify canonical root containment, check regular-file metadata, and read at most `max_scan_bytes + 1`; pending new-file state is capped/TTL-pruned with minute-bounded sweeps, existing-key handling, and rejection/recovery summaries; webhook queue is bounded (`sync_channel` + `try_send`) with full-queue recovery summaries and separate disconnect warnings; JSON parse errors report line/column/class only (no raw values); URL and headers validated at startup without echoing secrets.
+- **Coverage reporting**: directory renames rebase mapped paths and pending initial-close keys to one current path per rule; configured roots use `MOVE_SELF` identity checking and exit with a `coverage_lost`/`root_moved` or `root_lost` diagnostic on loss; moved-out children are retired via inode identity checks; unreadable dirs/entries/overflow emit `coverage_lost`. Populated incoming directories only generate future events (no subtree scan). Ancestor replacement above a root requires deployment restart verification.
 - **Built-in scanners**: `php`, `python`, and `shell` (default list when `scanners` is empty: `["php", "python", "shell"]`). All scan content regardless of file extension.
   - `php`: `<?php` followed by whitespace/EOF, plausible `<?=` short echo code (reject random binary `<?=` noise), PHAR/`__HALT_COMPILER` stub, PHP embedded in images (image magic + PHP evidence), dangerous PHP tokens/obfuscation chains (base64/gzinflate/rot13/hex/eval etc.).
   - `python`: Python shebangs, import/def/class/control syntax, Python-specific dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `pickle.loads`, `__import__`, etc.), and obfuscation chains (`base64.b64decode`/`bytes.fromhex`/`codecs.decode`/`marshal`/`chr(`/hex escapes combined with `eval`/`exec`/`compile`), plus image-polyglot evidence.
   - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
 - **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.4.5** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.4.5. Log + webhook only.
+- **No short-tag `<?` scanning in v0.4.6** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.4.6. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, or invalid webhook URL.
 
-## Config schema (v0.4.5)
+## Config schema (v0.4.6)
 
 ```json
 {
@@ -65,7 +65,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `recursive` defaults to `true`.
 - `match_extensions` are matched case-insensitively against suffix segments (leading dot ignored); the leading stem is skipped so `php.jpg` is not an extension match while `avatar.php.jpg` is.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines; Python import/control parsing avoids prose/JS false positives; mixed-language image findings keep scanner-qualified `image_polyglot` labels.
+- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines with shell-specific syntax (JS `export`/function forms excluded); Python weak imports require validated Python import grammar (Node/JS imports rejected); mixed-language image findings keep scanner-qualified `image_polyglot` labels.
 - `webhook_enabled` defaults to `true`; set `false` to disable webhook delivery even if `webhook_url` is set (log-only).
 - `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
 - `webhook_url` (valid HTTP(S) URL with host) and `webhook_headers` (valid HTTP token names/visible values) are validated at startup; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only. Webhook delivery is best effort; a full 256-slot queue drops webhook copies with a rate-limited warning while JSONL logging continues.
@@ -77,7 +77,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 2. On file create/move-in: check filename via `PathMatcher`; emit `filename_match` event if matched.
 3. If the rule has `inspect_new_file_contents: true`: scan the new/moved-in file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
 4. On `CLOSE_WRITE` of an existing file when `watch_modifications: true`: emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, scan content once.
-5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type (`php` for PHP, image types for polyglot images, `text` for plain Python/shell scripts).
+5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type (`php` for PHP, image types for polyglot images, `text` for plain Python/shell scripts). Non-UTF-8 paths include optional `path_bytes_hex`; all watcher events use the same path-aware constructor.
 6. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.
 7. Ordinary image uploads with no filename match and no scanner findings produce no log line and no webhook.
 

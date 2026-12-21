@@ -106,7 +106,6 @@ const COMMAND_PREFIXES: &[&[u8]] = &[
     b"id ",
     b"ls ",
     b"pwd",
-    b"export ",
     b"local ",
     b"set -",
     b"source ",
@@ -267,12 +266,11 @@ fn collect_weak_evidence(data: &[u8]) -> WeakEvidence {
             ev.has_loop = true;
             shell_context = true;
         }
-        if line.starts_with(b"function ") && !line.contains(&b'(') || util::contains(line, b"() {")
-        {
+        if is_shell_function_line(line) {
             ev.has_function = true;
             shell_context = true;
         }
-        if line.starts_with(b"export ")
+        if is_shell_export(line)
             || line.starts_with(b"local ")
             || line.starts_with(b"readonly ")
             || line.starts_with(b"declare ")
@@ -407,6 +405,67 @@ fn has_text_line_pattern(data: &[u8], patterns: &[&[u8]]) -> bool {
     false
 }
 
+// Detect shell function syntax while ignoring JavaScript `function name() {`.
+fn is_shell_function_line(line: &[u8]) -> bool {
+    // `function name {` without parentheses is shell syntax.
+    if line.starts_with(b"function ") {
+        return !line.contains(&b'(');
+    }
+    // `name() {` with a valid shell identifier prefix.
+    if let Some(pos) = util::find(line, b"() {") {
+        return valid_shell_ident(&line[..pos]);
+    }
+    false
+}
+
+// Detect shell export statements while rejecting JavaScript `export ...` forms.
+fn is_shell_export(line: &[u8]) -> bool {
+    // Require the export keyword and inspect the first token.
+    let Some(rest) = line.strip_prefix(b"export ") else {
+        return false;
+    };
+    let rest = util::trim_ascii_start_text(rest);
+    if rest.is_empty() {
+        return false;
+    }
+    // Reject JavaScript module declaration forms.
+    for js in [
+        b"const ".as_slice(),
+        b"let ",
+        b"var ",
+        b"function ",
+        b"class ",
+        b"default ",
+        b"async ",
+        b"interface ",
+        b"type ",
+        b"enum ",
+    ] {
+        if rest.starts_with(js) {
+            return false;
+        }
+    }
+    if matches!(rest[0], b'{' | b'*') {
+        return false;
+    }
+    // First exported token must look like a shell variable name.
+    let token = rest
+        .split(|b| b.is_ascii_whitespace() || *b == b'=')
+        .next()
+        .unwrap_or(rest);
+    valid_shell_ident(token)
+}
+
+// Validate a shell identifier (letters, digits, underscore; non-leading digit).
+fn valid_shell_ident(bytes: &[u8]) -> bool {
+    // Must be non-empty with a valid leading character.
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 // Detect a shell variable assignment line such as `FOO=bar`.
 fn is_var_assignment(line: &[u8]) -> bool {
     // Find the equals sign and validate the variable name before it.
@@ -508,6 +567,11 @@ mod tests {
         // Prose, ordinary JS, and binary noise with stray shell punctuation stay clean.
         assert!(scan(b"Hello, this is a normal text file with punctuation.").is_empty());
         assert!(scan(b"function add(a, b) { return a + b; }\nconsole.log(add(1, 2));").is_empty());
+        assert!(scan(b"export const active = true;\n").is_empty());
+        assert!(scan(
+            b"import os from \"node:os\";\nexport function read() {\n  return os.platform();\n}\n"
+        )
+        .is_empty());
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         jpeg.extend_from_slice(b"just image metadata");
         assert!(scan(&jpeg).is_empty());

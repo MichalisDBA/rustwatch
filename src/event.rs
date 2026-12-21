@@ -1,6 +1,8 @@
 //! Event payload and UTC timestamp helpers.
 
 use serde::{Deserialize, Serialize};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // One emitted watcher/scanner event, serialized to JSONL and webhook payloads.
@@ -9,6 +11,8 @@ pub struct Event {
     pub time: String,
     pub event: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_bytes_hex: Option<String>,
     pub reasons: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
@@ -18,7 +22,7 @@ pub struct Event {
     pub magic: Option<String>,
 }
 
-// Create an event using the current UTC timestamp.
+// Create an event using a UTF-8 path string (no lossless byte field).
 pub fn new_event(
     event: &str,
     path: &str,
@@ -27,15 +31,55 @@ pub fn new_event(
     sha256: Option<String>,
     magic: Option<String>,
 ) -> Event {
+    // Build a normal event without lossy-path metadata.
     Event {
         time: utc_timestamp(SystemTime::now()),
         event: event.to_string(),
         path: path.to_string(),
+        path_bytes_hex: None,
         reasons,
         size,
         sha256,
         magic,
     }
+}
+
+// Create an event from a Path, preserving raw bytes when lossy conversion occurs.
+pub fn new_event_for_path(
+    event: &str,
+    path: &Path,
+    reasons: Vec<String>,
+    size: Option<u64>,
+    sha256: Option<String>,
+    magic: Option<String>,
+) -> Event {
+    // Add raw Unix path bytes in hex only when UTF-8 conversion loses bytes.
+    let path_bytes_hex = if path.to_str().is_none() {
+        Some(hex_encode(path.as_os_str().as_bytes()))
+    } else {
+        None
+    };
+    Event {
+        time: utc_timestamp(SystemTime::now()),
+        event: event.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        path_bytes_hex,
+        reasons,
+        size,
+        sha256,
+        magic,
+    }
+}
+
+// Encode raw bytes as lowercase hexadecimal.
+fn hex_encode(bytes: &[u8]) -> String {
+    // Two hex chars per input byte.
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 // Format a SystemTime as UTC ISO-8601 with second precision.
@@ -75,6 +119,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
     use std::time::Duration;
 
     #[test]
@@ -103,5 +149,47 @@ mod tests {
         assert_eq!(value["event"], "filename_match");
         assert!(value.get("size").is_none());
         assert!(value.get("sha256").is_none());
+        assert!(value.get("path_bytes_hex").is_none());
+    }
+
+    #[test]
+    fn non_utf8_paths_keep_distinct_lossless_bytes() {
+        // Two lossy-displayed names remain distinguishable via path_bytes_hex.
+        let first_os = OsString::from_vec(vec![b'x', 0xff, b'.', b'p', b'h', b'p']);
+        let second_os = OsString::from_vec(vec![b'x', 0xfe, b'.', b'p', b'h', b'p']);
+        let first = Path::new(&first_os);
+        let second = Path::new(&second_os);
+        let ev1 = new_event_for_path(
+            "filename_match",
+            first,
+            vec!["extension:php".into()],
+            None,
+            None,
+            None,
+        );
+        let ev2 = new_event_for_path(
+            "filename_match",
+            second,
+            vec!["extension:php".into()],
+            None,
+            None,
+            None,
+        );
+        assert_ne!(ev1.path_bytes_hex, ev2.path_bytes_hex);
+        assert!(ev1.path_bytes_hex.is_some());
+        assert!(ev2.path_bytes_hex.is_some());
+
+        // Ordinary UTF-8 paths keep the existing schema without extra field.
+        let utf8 = new_event_for_path(
+            "filename_match",
+            Path::new("/tmp/ok.php"),
+            vec!["extension:php".into()],
+            None,
+            None,
+            None,
+        );
+        assert!(utf8.path_bytes_hex.is_none());
+        let json = serde_json::to_value(&utf8).expect("serialize");
+        assert!(json.get("path_bytes_hex").is_none());
     }
 }

@@ -54,6 +54,16 @@ pub fn count_occurrences(haystack: &[u8], needle: &[u8], limit: usize) -> usize 
     count
 }
 
+// Trim leading ASCII whitespace from text-like bytes.
+pub fn trim_ascii_start_text(line: &[u8]) -> &[u8] {
+    // Remove spaces/tabs/CR/LF from the beginning.
+    let mut i = 0;
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &line[i..]
+}
+
 // Trim leading ASCII spaces, tabs, and carriage returns.
 pub fn trim_ascii_start(line: &[u8]) -> &[u8] {
     // Skip indentation characters before checking line prefixes.

@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.4.5-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.5
+tar -xzf rustwatch-v0.4.6-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.6
 ./rustwatch --version
-# rustwatch 0.4.5
+# rustwatch 0.4.6
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.4.5-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.4.6-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.4.5-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.5
+tar -xzf rustwatch-v0.4.6-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.6
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.4.5
+cd rustwatch-v0.4.6
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -233,8 +233,20 @@ Unknown JSON fields are rejected to catch typos.
 - **Content scan enabled for new files**: after a new file finishes writing (or immediately on move-in), it is read once up to `max_scan_bytes`, SHA-256 is computed, configured scanners run; no filename/extension is required for detection.
 - **Modified existing files**: when `watch_modifications: true`, close-after-write modifications of files existing before or after startup emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, content is scanned once and `content_match` is emitted on findings.
 - **Low-load behavior**: watches only `CREATE | MOVED_TO | CLOSE_WRITE` (no `IN_MODIFY`, `IN_OPEN`, or `IN_ACCESS`), does no startup/full scans, bounds reads with a one-open symlink-safe handle and `max_scan_bytes + 1` sentinel, and only reads files when content inspection is enabled.
-- **Coverage tracking**: directory renames update mapped paths; watch invalidation, unreadable dirs, queue overflow, and pending-limit issues emit `coverage_lost`; loss of a configured root exits for supervised restart. Populated incoming directories are watched for future events only.
-- **Policy matrix**: see `docs/CONFIGURATION.md` for the six new/modified/moved-in content-scan combinations.
+- **Coverage tracking**: directory renames rebase paths and pending close keys; configured roots use `MOVE_SELF` detection; moved-out children are retired via identity validation; watch invalidation, unreadable dirs/entries, queue overflow, root loss/move, and pending-limit issues emit `coverage_lost`. Loss of a configured root exits for supervised restart. Populated incoming directories are watched for future events only.
+- **Policy matrix**: a newly created file is inspected at its initial close when `inspect_new_file_contents` is on; a completed file moved in is inspected if either new-file inspection or enabled modification inspection is on; later edits require both modification switches. See the table in `docs/CONFIGURATION.md`.
+
+### Coverage-loss runbook
+
+| Signal | Response |
+|---|---|
+| `root_moved` / `root_lost` / root error exit | Keep watch roots stable across deployments; verify coverage on the final path with a harmless marker; restart under supervision; treat events during the gap as unverified. |
+| `inotify_queue_overflow` | Treat coverage as uncertain; perform a controlled restart, verify configured directories, and review the affected interval separately. |
+| `watch_invalidated` on a child | Correlate with planned deletion/deployment; escalate if an expected directory still lacks coverage. |
+| `directory_unreadable` / `directory_entry_unreadable` / `directory_watch_failed` | Check permissions, inotify watch limits/resources, and verify registration after correction. |
+| `pending_entries_expired` / `pending_limit_reached` / recovery | Check upload duration/concurrency; rejected counts are summarized when tracking recovers. |
+
+Global coverage events (`inotify_queue_overflow`, `pending_entries_expired`) have an empty `path`; root/subtree events carry the affected path. Non-UTF-8 paths include optional `path_bytes_hex`.
 - **Normal uploads**: a new file with no filename match and no scanner findings produces no log line and no webhook.
 - **No existing-file scan at startup**; only new/moved-in files and, when enabled, files modified after startup are inspected.
 - **No quarantine/delete**: log and webhook only.
@@ -346,6 +358,7 @@ Event fields:
 | `size` | File size in bytes when available |
 | `sha256` | SHA-256 of scanned content (content matches only) |
 | `magic` | Sniffed file type: known signature (`jpeg`, `png`, `gif`, `webp`, `bmp`, `tiff`, `heic`, `pdf`, `elf`, `zip`), `php` when PHP markers are present, `text` for printable text, else `unknown` (content matches only) |
+| `path_bytes_hex` | Optional raw Unix path bytes in hex when `path` lost non-UTF-8 bytes in display conversion |
 
 Webhook delivery:
 - One background worker thread; a slow/failing webhook does not block file watching.
