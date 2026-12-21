@@ -5,7 +5,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.1.0`
+**Current version:** `0.2.0`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,14 +44,14 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.1.0
+# rustwatch 0.2.0
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.1.0-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.1.0-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.2.0-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.2.0-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -77,7 +77,7 @@ Example config (`config.example.json`):
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
       "scanners": ["php"]
     }
   ],
@@ -89,8 +89,8 @@ Example config (`config.example.json`):
 ```
 
 - `match_extensions` / `match_names` trigger immediate alerts on file create or move-in.
-- `scan_new_files: false` means filename checks only.
-- `scan_new_files: true` scans each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
+- `inspect_new_file_contents: false` means filename checks only.
+- `inspect_new_file_contents: true` scans each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
 - `scanners` is optional; default is `["php"]`.
 - `webhook_url` is optional; without it events go only to the JSONL log.
 - `webhook_headers` is optional custom header map for the webhook POST.

@@ -33,9 +33,9 @@ Unknown fields are rejected so typos are caught immediately.
       // false = filename/extension checks only (no file contents read).
       // true  = also read each newly created/moved-in file once and scan
       //         its contents for hidden PHP/polyglot payloads.
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
 
-      // Content scanners to run when scan_new_files is true.
+      // Content scanners to run when inspect_new_file_contents is true.
       // Optional; defaults to ["php"] when omitted or empty.
       "scanners": ["php"]
     }
@@ -57,9 +57,9 @@ Unknown fields are rejected so typos are caught immediately.
 }
 ```
 
-## `scan_new_files` in plain English
+## `inspect_new_file_contents` in plain English
 
-`scan_new_files` answers one question for each watched directory:
+`inspect_new_file_contents` answers one question for each watched directory:
 
 > **When a new file appears here, should I inspect its contents for hidden PHP, or only check its filename?**
 
@@ -71,8 +71,8 @@ Unknown fields are rejected so typos are caught immediately.
 Notes:
 - Applies only to **new files created/moved in after startup**; it is not a startup scan or periodic scan of existing files.
 - `max_scan_bytes` limits content reading; larger files are skipped with a stderr warning (filename matching still applies).
-- If `scan_new_files` is `false`, `scanners` is unused.
-- If `scan_new_files` is `true` and `scanners` is omitted/empty, the default is `["php"]`.
+- If `inspect_new_file_contents` is `false`, `scanners` is unused.
+- If `inspect_new_file_contents` is `true` and `scanners` is omitted/empty, the default is `["php"]`.
 
 ## All options
 
@@ -83,7 +83,7 @@ Notes:
 | `watch[].recursive` | boolean | No | `true` | Watch subdirectories and add watches for newly created subdirectories |
 | `watch[].match_extensions` | string[] | No | `[]` | Case-insensitive extension matches; leading dot ignored; catches double extensions (`x.php.jpg`) |
 | `watch[].match_names` | string[] | No | `[]` | Case-insensitive exact filename matches |
-| `watch[].scan_new_files` | boolean | No | `false` | Read and content-scan newly created/moved-in files regardless of extension |
+| `watch[].inspect_new_file_contents` | boolean | No | `false` | Read and content-scan newly created/moved-in files regardless of extension |
 | `watch[].scanners` | string[] | No | `["php"]` when scanning | Content scanner names; currently `php` |
 | `log_file` | string | Yes | — | Append-only JSONL log path |
 | `webhook_url` | string | No | — | Generic HTTP(S) webhook URL for JSON POST alerts |
@@ -102,7 +102,7 @@ Notes:
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
       "scanners": ["php"]
     }
   ],
@@ -122,7 +122,7 @@ Notes:
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar"],
       "match_names": [".htaccess"],
-      "scan_new_files": false
+      "inspect_new_file_contents": false
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl"
@@ -139,7 +139,7 @@ Notes:
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
       "scanners": ["php"]
     },
     {
@@ -147,7 +147,7 @@ Notes:
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": false
+      "inspect_new_file_contents": false
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -158,6 +158,6 @@ Notes:
 ## Events generated
 
 - `filename_match` — created/moved-in filename matched `match_extensions` or `match_names`.
-- `content_match` — `scan_new_files` was enabled and the scanner detected PHP evidence inside the new file (even with an image extension).
+- `content_match` — `inspect_new_file_contents` was enabled and the scanner detected PHP evidence inside the new file (even with an image extension).
 
 Both event types are written to `log_file` and posted to `webhook_url` (if set).

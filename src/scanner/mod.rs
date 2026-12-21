@@ -39,7 +39,7 @@ pub trait Scanner: Send + Sync {
 static PHP_SCANNER: php::PhpScanner = php::PhpScanner;
 // Registry of all compiled scanners.
 static REGISTRY: [&'static dyn Scanner; 1] = [&PHP_SCANNER];
-// Default scanner list when scan_new_files is enabled without explicit names.
+// Default scanner list when inspect_new_file_contents is enabled without explicit names.
 pub const DEFAULT_SCANNERS: &[&str] = &["php"];
 
 // Return all registered scanner names.

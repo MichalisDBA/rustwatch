@@ -196,7 +196,7 @@ impl Watcher {
                 self.emit_filename_match(&path, reason);
             }
             // Schedule content scan only when enabled for this rule.
-            if rule.scan_new_files {
+            if rule.inspect_new_file_contents {
                 if moved_in {
                     self.scan_file(&path, &rule);
                 } else if created {

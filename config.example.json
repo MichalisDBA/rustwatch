@@ -5,7 +5,7 @@
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
       "scanners": ["php"]
     }
   ],

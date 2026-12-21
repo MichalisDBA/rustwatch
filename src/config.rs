@@ -43,7 +43,7 @@ pub struct WatchRule {
     #[serde(default)]
     pub match_names: Vec<String>,
     #[serde(default)]
-    pub scan_new_files: bool,
+    pub inspect_new_file_contents: bool,
     #[serde(default)]
     pub scanners: Vec<String>,
 }
@@ -132,7 +132,7 @@ impl WatchRule {
     // Resolve scanner names for this rule, defaulting to ["php"] when unspecified.
     pub fn effective_scanners(&self) -> Vec<String> {
         // Return empty when content scanning is disabled.
-        if !self.scan_new_files {
+        if !self.inspect_new_file_contents {
             return Vec::new();
         }
         // Use configured list, or the default built-in php scanner.
@@ -186,7 +186,7 @@ mod tests {
         let cfg = Config::from_json(&minimal_json(&dir, "")).expect("valid config");
         assert_eq!(cfg.watch.len(), 1);
         assert!(cfg.watch[0].recursive);
-        assert!(!cfg.watch[0].scan_new_files);
+        assert!(!cfg.watch[0].inspect_new_file_contents);
         assert_eq!(cfg.max_scan_bytes, 8 * 1024 * 1024);
         fs::remove_dir_all(dir).ok();
     }
@@ -195,11 +195,14 @@ mod tests {
     fn effective_scanners_respects_switch_and_default() {
         // Disabled scan returns empty list; enabled scan defaults to php.
         let dir = temp_dir("scanners");
-        let cfg = Config::from_json(&minimal_json(&dir, r#", "scan_new_files": true"#))
-            .expect("valid config");
+        let cfg = Config::from_json(&minimal_json(
+            &dir,
+            r#", "inspect_new_file_contents": true"#,
+        ))
+        .expect("valid config");
         assert_eq!(cfg.watch[0].effective_scanners(), vec!["php"]);
         let mut rule = cfg.watch[0].clone();
-        rule.scan_new_files = false;
+        rule.inspect_new_file_contents = false;
         assert!(rule.effective_scanners().is_empty());
         fs::remove_dir_all(dir).ok();
     }

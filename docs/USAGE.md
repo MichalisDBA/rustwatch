@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.1.0
+tar -xzf rustwatch-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.2.0
 ./rustwatch --version
-# rustwatch 0.1.0
+# rustwatch 0.2.0
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.1.0-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.2.0-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.1.0
+tar -xzf rustwatch-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.2.0
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.1.0
+cd rustwatch-v0.2.0
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -170,7 +170,7 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
       "scanners": ["php"]
     },
     {
@@ -178,7 +178,7 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": false
+      "inspect_new_file_contents": false
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -209,7 +209,7 @@ For a line-by-line annotated example, see [`CONFIGURATION.md`](CONFIGURATION.md)
 | `watch[].recursive` | No | `true` | Watch existing and newly created subdirectories |
 | `watch[].match_extensions` | No | `[]` | Case-insensitive extension list; leading dot ignored; matches final and inner extensions (e.g. `.php`, `x.php.jpg`) |
 | `watch[].match_names` | No | `[]` | Case-insensitive exact filename matches (e.g. `.user.ini`, `.htaccess`) |
-| `watch[].scan_new_files` | No | `false` | When `true`, content-scan each newly created/moved-in file regardless of extension |
+| `watch[].inspect_new_file_contents` | No | `false` | When `true`, content-scan each newly created/moved-in file regardless of extension |
 | `watch[].scanners` | No | `["php"]` when scanning enabled | Content scanner names; unknown names fail config validation |
 | `log_file` | Yes | — | JSONL log path (appended); parent directory is created if missing |
 | `webhook_url` | No | — | HTTP(S) endpoint for JSON POST alerts; without it events are log-only |
@@ -237,7 +237,7 @@ Unknown JSON fields are rejected to catch typos.
 
 ### Multiple watches
 
-Each entry in `watch` has its own matcher and scan settings. Use `scan_new_files: false` for directories where you only want filename alerts (no file reads), and `true` where uploaded files should be content-inspected.
+Each entry in `watch` has its own matcher and scan settings. Use `inspect_new_file_contents: false` for directories where you only want filename alerts (no file reads), and `true` where uploaded files should be content-inspected.
 
 ## 5. Running
 
@@ -373,7 +373,7 @@ Common checks:
 - **Overflow warnings**: a burst of events exceeded the kernel queue; increase `max_queued_events` or reduce watched churn. The warning is written to stderr/journald.
 - **Webhook not arriving**: check DNS/HTTPS connectivity from the host, `webhook_url` format (`http://` or `https://`), and journal logs for `rustwatch: webhook ...` errors. Check the JSONL log to confirm the event was detected.
 - **Large files not scanned**: files over `max_scan_bytes` are skipped with a stderr warning; filename alerts still work.
-- **PHP hidden in an image not detected**: confirm `scan_new_files: true` on that watch rule and that the payload contains a detectable PHP tag (`<?php`/`<?=`) within the file. Inspection is content-based and does not rely on the file extension.
+- **PHP hidden in an image not detected**: confirm `inspect_new_file_contents: true` on that watch rule and that the payload contains a detectable PHP tag (`<?php`/`<?=`) within the file. Inspection is content-based and does not rely on the file extension.
 
 ## 8. Extending scanners
 

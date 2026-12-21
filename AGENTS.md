@@ -19,8 +19,8 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS). Do not add unnecessary crates.
 - **Extensible scanners**: the watcher core emits events, the path matcher checks names/extensions, and content scanners implement the `Scanner` trait and are selected by name from config. Adding a future scanner must only require adding a module, registering it, and enabling it in config.
 - **Per-watch scan switch**:
-  - `scan_new_files: false` → filename matching only; no file contents read.
-  - `scan_new_files: true` → after a newly created/renamed file completes, scan it once regardless of extension (up to `max_scan_bytes`).
+  - `inspect_new_file_contents: false` → filename matching only; no file contents read.
+  - `inspect_new_file_contents: true` → after a newly created/renamed file completes, scan it once regardless of extension (up to `max_scan_bytes`).
 - **Built-in `php` scanner** for v1:
   - `<?php` followed by whitespace/EOF,
   - plausible `<?=` short echo code (reject random binary `<?=` noise),
@@ -41,7 +41,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "scan_new_files": true,
+      "inspect_new_file_contents": true,
       "scanners": ["php"]
     }
   ],
@@ -55,7 +55,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `recursive` defaults to `true`.
 - `match_extensions` are matched case-insensitively; a leading dot is ignored.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and `scan_new_files` is true, default is `["php"]`.
+- `scanners` is optional; when empty and `inspect_new_file_contents` is true, default is `["php"]`.
 - `webhook_url` and `webhook_headers` are optional; without a URL, alerts go to the JSONL log only.
 - Extensions/names trigger immediate alerts on create/move-in. Content scanning runs after `IN_CLOSE_WRITE` for created files and immediately for files moved into a watched directory.
 
@@ -63,7 +63,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 
 1. inotify watches directories (`CREATE | MOVED_TO | CLOSE_WRITE`); recursive watch setup adds one watch per directory and dynamically watches new directories.
 2. On file create/move-in: check filename via `PathMatcher`; emit `filename_match` event if matched.
-3. If the rule has `scan_new_files: true`: scan the new file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
+3. If the rule has `inspect_new_file_contents: true`: scan the new file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
 4. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type.
 5. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.
 6. Ordinary image uploads with no filename match and no scanner findings produce no log line and no webhook.

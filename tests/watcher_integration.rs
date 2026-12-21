@@ -61,7 +61,7 @@ fn watches_creates_renames_and_polyglot_images() {
             "recursive": true,
             "match_extensions": ["php"],
             "match_names": [".user.ini"],
-            "scan_new_files": true,
+            "inspect_new_file_contents": true,
             "scanners": ["php"]
           }}],
           "log_file": "{}",
