@@ -103,6 +103,7 @@ src/scanner/mod.rs   Scanner trait, registry, context, findings
 src/scanner/magic.rs magic-byte sniffing
 src/scanner/php.rs   built-in PHP/polyglot scanner
 docs/USAGE.md        runtime requirements, per-distro notes, usage and ops guide
+docs/CONFIGURATION.md annotated config reference for all options
 scripts/release.sh   release build and source+binary tarball packaging
 tests/               watcher and webhook integration tests
 ```
@@ -110,6 +111,7 @@ tests/               watcher and webhook integration tests
 ## Releases
 
 - Every release tarball must include the **complete source tree** (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `README.md`, `AGENTS.md`, `config.example.json`, `scripts/`) plus the compiled `rustwatch` binary, so it can be moved to a new machine and rebuilt.
+- Keep `docs/CONFIGURATION.md` in sync with `src/config.rs` and `config.example.json`; it is the annotated reference for every config option (JSON itself cannot contain comments).
 - Use `scripts/release.sh` to run `fmt`, `clippy`, tests, release build, and package `dist/rustwatch-v<version>-<target>.tar.gz` plus checksums.
 - Increment `Cargo.toml` version for every new release; `rustwatch --version` must print `rustwatch <version>`.
 - Keep release archives out of git (`dist/` is ignored).

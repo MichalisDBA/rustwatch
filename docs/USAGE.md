@@ -198,6 +198,8 @@ Validate the config before starting:
 rustwatch --config /etc/rustwatch.json --check-config
 ```
 
+For a line-by-line annotated example, see [`CONFIGURATION.md`](CONFIGURATION.md).
+
 ### Configuration reference
 
 | Field | Required | Default | Description |

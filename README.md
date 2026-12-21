@@ -3,6 +3,7 @@
 Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created files for embedded PHP/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
 
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
+**Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
 **Current version:** `0.1.0`
 
