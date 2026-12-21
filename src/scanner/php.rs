@@ -101,7 +101,7 @@ impl Scanner for PhpScanner {
         }
 
         // Flag executable PHP embedded inside a recognized image.
-        let magic_kind = magic::sniff(data);
+        let magic_kind = magic::sniff_signature(data);
         if magic::is_image(magic_kind) && (has_php_tag || has_short_echo || has_phar) {
             findings.push(finding("image_polyglot"));
         }

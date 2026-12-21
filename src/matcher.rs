@@ -38,8 +38,8 @@ impl PathMatcher {
             return Some(format!("name:{name}"));
         }
 
-        // Check every dot-separated segment to catch double extensions.
-        for segment in name.split('.') {
+        // Check suffix segments only; skip the leading stem component.
+        for segment in name.split('.').skip(1) {
             if !segment.is_empty() && self.extensions.contains(segment) {
                 return Some(format!("extension:{segment}"));
             }
@@ -104,10 +104,14 @@ mod tests {
 
     #[test]
     fn ignores_normal_images_and_partial_words() {
-        // Normal uploads and substrings are not extension matches.
+        // Normal uploads, stem prefixes, and substrings are not extension matches.
         let m = matcher();
         assert!(m.match_path(Path::new("/x/photo.jpg")).is_none());
+        assert!(m.match_path(Path::new("/x/php.jpg")).is_none());
         assert!(m.match_path(Path::new("/x/myphpfile.txt")).is_none());
-        assert!(m.match_path(Path::new("/x/archive.php.zip")).is_some());
+        assert_eq!(
+            m.match_path(Path::new("/x/archive.php.zip")).as_deref(),
+            Some("extension:php")
+        );
     }
 }

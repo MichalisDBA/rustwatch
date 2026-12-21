@@ -97,12 +97,30 @@ impl Config {
         if self.max_scan_bytes == 0 {
             return Err("max_scan_bytes must be greater than 0".to_string());
         }
-        // Webhook URL, if present, must be HTTP(S) and non-empty.
-        if let Some(url) = &self.webhook_url {
-            if url.trim().is_empty() || !(url.starts_with("http://") || url.starts_with("https://"))
+        // Webhook URL, if present, must be a complete HTTP(S) URL with a host.
+        if let Some(url_string) = &self.webhook_url {
+            let parsed =
+                url::Url::parse(url_string).map_err(|_| "invalid webhook_url".to_string())?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().map(str::is_empty).unwrap_or(true)
             {
-                return Err("webhook_url must start with http:// or https://".to_string());
+                return Err(
+                    "webhook_url must be a valid http:// or https:// URL with a host".to_string(),
+                );
             }
+        }
+        // Webhook header names/values must be valid HTTP tokens without newlines.
+        for (name, value) in &self.webhook_headers {
+            if !valid_header_name(name) {
+                return Err("invalid webhook_headers name".to_string());
+            }
+            if !valid_header_value(value) {
+                return Err("invalid webhook_headers value".to_string());
+            }
+        }
+        // Reject limits that cannot be incremented for the bounded read sentinel.
+        if self.max_scan_bytes.checked_add(1).is_none() {
+            return Err("max_scan_bytes is too large".to_string());
         }
         // Validate each watch rule independently.
         for rule in &self.watch {
@@ -149,6 +167,40 @@ impl Config {
         }
         Ok(())
     }
+}
+
+// Validate an HTTP header name token.
+fn valid_header_name(name: &str) -> bool {
+    // Name must be a non-empty RFC token.
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+// Validate an HTTP header value without control/newline bytes.
+fn valid_header_value(value: &str) -> bool {
+    // Values may contain visible ASCII, space, or tab; no CR/LF/NUL.
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
 }
 
 impl WatchRule {
@@ -336,6 +388,43 @@ mod tests {
         let cfg_off = Config::from_json(&disabled).expect("valid disabled webhook");
         assert!(!cfg_off.webhook_enabled);
         assert!(cfg_off.active_webhook_url().is_none());
+        fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn rejects_hostless_webhook_and_invalid_headers() {
+        // Hostless URLs and invalid header names/values are rejected without echoing secrets.
+        let dir = temp_dir("webhook-validate");
+        let base = minimal_json(&dir, "");
+        let hostless = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            "\"log_file\": \"/tmp/x.jsonl\", \"webhook_url\": \"https://\"",
+        );
+        let err = Config::from_json(&hostless).expect_err("hostless URL rejected");
+        assert!(err.contains("webhook"));
+
+        let secret = "super-secret-token-value";
+        let bad_header = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            &format!(
+                "\"log_file\": \"/tmp/x.jsonl\", \"webhook_url\": \"https://example.com/hook\", \"webhook_headers\": {{\"bad\\nheader\": \"{secret}\"}}"
+            ),
+        );
+        let err = Config::from_json(&bad_header).expect_err("bad header rejected");
+        assert!(err.contains("webhook_headers"));
+        assert!(!err.contains(secret));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rejects_unrepresentable_scan_limit() {
+        // u64::MAX cannot support the +1 sentinel read check.
+        let dir = temp_dir("overflow-limit");
+        let base = minimal_json(&dir, "");
+        let huge = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            "\"log_file\": \"/tmp/x.jsonl\", \"max_scan_bytes\": 18446744073709551615",
+        );
+        assert!(Config::from_json(&huge).is_err());
         fs::remove_dir_all(dir).ok();
     }
 }

@@ -5,7 +5,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.4.0`
+**Current version:** `0.4.5`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,17 +44,17 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.4.0
+# rustwatch 0.4.5
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.4.0-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.4.0-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.4.5-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.4.5-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.4.5-x86_64-unknown-linux-gnu.sha256
 ```
 
-Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
+Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
 
 On a completely fresh machine with no Rust installed, the `rustup` commands above are the only prerequisites. No system libraries are required beyond a C compiler/linker for the bundled Rust TLS dependency build (`gcc`, `make`, `perl` are typically already present on Linux).
 
@@ -91,12 +91,12 @@ Example config (`config.example.json`):
 }
 ```
 
-- `match_extensions` / `match_names` trigger immediate alerts on file create or move-in.
+- `match_extensions` / `match_names` trigger immediate alerts on file create or move-in; extension matching checks suffix segments only (`php.jpg` is not an extension match, `avatar.php.jpg` is).
 - `inspect_new_file_contents`: `false` = no content reads for new/moved-in files; `true` = read and scan each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
 - `watch_modifications`: `true` = watch close-after-write changes to existing files; matched filenames emit `file_modified`.
 - `inspect_modified_file_contents`: requires `watch_modifications: true`; when `true`, modified existing files are read and scanned once on close-write (up to `max_scan_bytes`).
 - `scanners` is optional; default is `["php", "python", "shell"]`.
-- `webhook_enabled` (default `true`) can disable webhook delivery; `webhook_url` is optional; without a URL or with webhooks disabled, events go only to the JSONL log.
+- `webhook_enabled` (default `true`) can disable webhook delivery; `webhook_url` is optional and validated as a complete HTTP(S) URL; without a URL or with webhooks disabled, events go only to the JSONL log. Webhook delivery is best effort with a bounded 256-event queue; overflow drops webhook copies with a rate-limited warning while JSONL logging continues.
 - `webhook_headers` is optional custom header map for the webhook POST.
 - `log_file` is appended as JSON Lines (one event per line).
 - `recursive` defaults to `true`.
@@ -121,6 +121,7 @@ Event types:
 - `filename_match` — created/moved-in filename matched an extension or exact name.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched an extension or exact name.
 - `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence in a new, moved-in, or modified file. `magic` is `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
+- `coverage_lost` — watch coverage degraded (inotify queue overflow, invalidated subdirectory watch, unreadable directory, pending-state limit). A lost configured watch root exits with an error for supervised restart.
 
 ## Systemd example (optional)
 

@@ -104,7 +104,9 @@ Controls **whether in-place edits/appends to existing files are noticed**:
 - The initial close of a newly created file is treated as the new-file event, not a modification.
 - A pre-existing file modified after rustwatch starts is caught.
 - Editor “write temp + rename over target” operations generate `IN_MOVED_TO`; those are treated as moved-in files and scanned according to `inspect_new_file_contents` (or modified inspection if enabled).
-- Deletions/metadata-only changes (`chmod`, `chown`) are not watched in v0.4.0.
+- Deletions/metadata-only changes (`chmod`, `chown`) are not watched in v0.4.5.
+- Directory renames within a watched tree rebase mapped paths to the current path (no stale old-path alerts). Populated directories moved in are watched for future events only; existing children are not re-scanned.
+- Coverage degradation emits `coverage_lost` events; losing a configured watch root exits with an error for supervised restart.
 
 ### `inspect_modified_file_contents`
 
@@ -126,7 +128,7 @@ Controls **content scanning of modified existing files**:
 | `watch` | array | Yes | — | Non-empty list of watch rules |
 | `watch[].path` | string | Yes | — | Existing directory path |
 | `watch[].recursive` | boolean | No | `true` | Watch subdirectories and add watches for new subdirectories |
-| `watch[].match_extensions` | string[] | No | `[]` | Case-insensitive extension matches; leading dot ignored; catches double extensions (`x.php.jpg`) |
+| `watch[].match_extensions` | string[] | No | `[]` | Case-insensitive suffix-segment matches; leading dot ignored; stem skipped (so `php.jpg` is not matched, `avatar.php.jpg` is) |
 | `watch[].match_names` | string[] | No | `[]` | Case-insensitive exact filename matches |
 | `watch[].inspect_new_file_contents` | boolean | No | `false` | Content-scan newly created/moved-in files regardless of extension |
 | `watch[].watch_modifications` | boolean | No | `false` | Emit events for in-place modifications of existing files |
@@ -211,6 +213,21 @@ Controls **content scanning of modified existing files**:
 }
 ```
 
+## Content-match policy matrix
+
+| `inspect_new_file_contents` | `watch_modifications` | `inspect_modified_file_contents` | Initial close of new file | Moved-in file | Later edit of existing file |
+|---|---|---|---|---|---|
+| Off | Off | Off | No | No | No |
+| Off | On | Off | No | No | No |
+| Off | On | On | No | **Yes** | Yes |
+| On | Off | Off | Yes | Yes | No |
+| On | On | Off | Yes | Yes | No |
+| On | On | On | Yes | Yes | Yes |
+
+- Moved-in files are scanned when either content-inspection policy is active (compatibility behavior pinned by tests).
+- Editor replace via temp-file rename arrives as `MOVED_TO`; files created before rustwatch starts are only inspected on later edits when modification watching/inspection are enabled.
+- Content scanning is heuristic, not proof of execution/compromise. Existing files are not scanned at startup.
+
 ## Built-in content scanners
 
 All scanners run only when content inspection is enabled, read only files at most `max_scan_bytes`, and use static byte heuristics (no execution, no payload decoding, no external tools). Findings are prefixed with the scanner name, e.g. `php:php_open_tag`, `python:python_obfuscated`, `shell:dangerous_shell_token:dev_tcp`.
@@ -242,7 +259,9 @@ All scanners run only when content inspection is enabled, read only files at mos
 
 ### Magic types
 
-`magic` is one of the known signatures (`jpeg`, `png`, `gif`, `webp`, `bmp`, `tiff`, `heic`, `pdf`, `elf`, `zip`), `php` when PHP markers are present, `text` for printable text, otherwise `unknown`.
+`magic` is one of the known signatures (`jpeg`, `png`, `gif`, `webp`, `bmp`, `tiff`, `heic`, `pdf`, `elf`, `zip`), `php` when PHP markers are present, `text` for printable text, otherwise `unknown`. HEIC/HEIF requires a valid `ftyp` image brand (`heic`, `heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, `msf1`); generic `isom` containers stay `unknown`.
+
+Heuristics can produce false positives/negatives; tune on your data and keep defense-in-depth. Weak shell evidence is only counted from coherent printable ASCII lines with shell context; Python import/control parsing avoids prose/JavaScript false positives; binary content is never skipped.
 
 ### Performance notes
 
@@ -254,6 +273,7 @@ All scanners run only when content inspection is enabled, read only files at mos
 
 - `filename_match` — a created/moved-in filename matched `match_extensions` or `match_names`.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched `match_extensions`/`match_names` (requires `watch_modifications: true`).
-- `content_match` — a scanner found PHP/polyglot evidence during content inspection of a new, moved-in, or modified file.
+- `content_match` — a scanner found PHP/Python/shell/polyglot evidence during content inspection of a new, moved-in, or modified file.
+- `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_watch_failed`, `pending_entries_expired`, `pending_limit_reached`). Loss of a configured watch root terminates with an error so a supervisor can restart it.
 
-All events are written to `log_file` and posted to `webhook_url` (if set).
+All events are written to `log_file` and optionally posted to `webhook_url` (if enabled and set). Logging flushes the user-space buffer, not `fsync`; recent lines may be lost on OS crash/power loss. Webhook delivery is best effort: the queue holds 256 events, overflow drops webhook copies with a rate-limited warning while JSONL logging continues.

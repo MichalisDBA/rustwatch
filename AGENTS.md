@@ -16,7 +16,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **Webhook-only alerting**: generic HTTP(S) JSON POST via `webhook_url`; `webhook_enabled` (default `true`) can disable delivery while keeping the URL configured. No Telegram/Slack/email/provider-specific integrations.
 - **JSONL event log** alongside webhook alerts.
 - **No external tools**: no YARA, no ClamAV, no libmagic, no shell scripts, no dynamic plugin loading.
-- **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS). Do not add unnecessary crates.
+- **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS), `url` (endpoint validation), `libc` (`O_NOFOLLOW`/`O_NONBLOCK` flags). Do not add unnecessary crates.
 - **Extensible scanners**: the watcher core emits events, the path matcher checks names/extensions, and content scanners implement the `Scanner` trait and are selected by name from config. Adding a future scanner must only require adding a module, registering it, and enabling it in config.
 - **Per-watch scan switches**:
   - `inspect_new_file_contents: false` → no content reads for newly created/moved-in files.
@@ -26,17 +26,19 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   - `inspect_modified_file_contents: false` → modification events do not read file contents.
   - `inspect_modified_file_contents: true` → requires `watch_modifications: true`; modified files are scanned once on close-write (up to `max_scan_bytes`).
 - **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE` to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
+- **Bounded/resilient runtime**: content reads open once with `O_NOFOLLOW|O_NONBLOCK`, verify canonical root containment, check regular-file metadata, and read at most `max_scan_bytes + 1`; pending new-file state is capped/TTL-pruned; webhook queue is bounded (`sync_channel` + `try_send`) with dropped-copy counters/rate-limited warnings; URL and headers validated at startup without echoing secrets.
+- **Coverage reporting**: directory renames rebase mapped paths to one current path per rule; watch invalidation/unreadable dirs/overflow emit `coverage_lost` events; loss of a configured root exits with an error for supervised restart. Directory renames within watched trees update descendants; populated incoming directories only generate future events (no subtree scan).
 - **Built-in scanners**: `php`, `python`, and `shell` (default list when `scanners` is empty: `["php", "python", "shell"]`). All scan content regardless of file extension.
   - `php`: `<?php` followed by whitespace/EOF, plausible `<?=` short echo code (reject random binary `<?=` noise), PHAR/`__HALT_COMPILER` stub, PHP embedded in images (image magic + PHP evidence), dangerous PHP tokens/obfuscation chains (base64/gzinflate/rot13/hex/eval etc.).
   - `python`: Python shebangs, import/def/class/control syntax, Python-specific dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `pickle.loads`, `__import__`, etc.), and obfuscation chains (`base64.b64decode`/`bytes.fromhex`/`codecs.decode`/`marshal`/`chr(`/hex escapes combined with `eval`/`exec`/`compile`), plus image-polyglot evidence.
   - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
-- **Magic sniffing**: known image/file signatures; fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.4.0** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.4.0. Log + webhook only.
+- **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
+- **No short-tag `<?` scanning in v0.4.5** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.4.5. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, or invalid webhook URL.
 
-## Config schema (v0.4.0)
+## Config schema (v0.4.5)
 
 ```json
 {
@@ -61,12 +63,12 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 ```
 
 - `recursive` defaults to `true`.
-- `match_extensions` are matched case-insensitively; a leading dot is ignored.
+- `match_extensions` are matched case-insensitively against suffix segments (leading dot ignored); the leading stem is skipped so `php.jpg` is not an extension match while `avatar.php.jpg` is.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation.
+- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines; Python import/control parsing avoids prose/JS false positives; mixed-language image findings keep scanner-qualified `image_polyglot` labels.
 - `webhook_enabled` defaults to `true`; set `false` to disable webhook delivery even if `webhook_url` is set (log-only).
 - `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
-- `webhook_url` and `webhook_headers` are optional; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only.
+- `webhook_url` (valid HTTP(S) URL with host) and `webhook_headers` (valid HTTP token names/visible values) are validated at startup; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only. Webhook delivery is best effort; a full 256-slot queue drops webhook copies with a rate-limited warning while JSONL logging continues.
 - Extensions/names trigger immediate `filename_match` alerts on create/move-in; `watch_modifications` emits `file_modified` on close-after-write of existing files; content scanning runs after `IN_CLOSE_WRITE` for created/modified files and immediately for files moved into a watched directory.
 
 ## Event flow
@@ -125,8 +127,8 @@ tests/               watcher and webhook integration tests
 ## Releases
 
 - Every release tarball must include the **complete source tree** (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `README.md`, `AGENTS.md`, `config.example.json`, `scripts/`) plus the compiled `rustwatch` binary, so it can be moved to a new machine and rebuilt.
-- Keep `docs/CONFIGURATION.md` in sync with `src/config.rs` and `config.example.json`; it is the annotated reference for every config option (JSON itself cannot contain comments).
-- Use `scripts/release.sh` to run `fmt`, `clippy`, tests, release build, and package `dist/rustwatch-v<version>-<target>.tar.gz` plus checksums.
+- Keep `docs/CONFIGURATION.md` in sync with `src/config.rs` and `config.example.json`; it is the annotated reference for every config option (JSON itself cannot contain comments). Document heuristic limitations and the content-scan policy matrix.
+- Use `scripts/release.sh` to run locked `fmt`/`clippy`/tests/release build and package `dist/rustwatch-v<version>-<target>.tar.gz` (including `RUST_TOOLCHAIN.txt`) plus checksums; verify a clean build from the unpacked artifact when practical.
 - Increment `Cargo.toml` version for every new release; `rustwatch --version` must print `rustwatch <version>`.
 - Keep release archives out of git (`dist/` is ignored).
 

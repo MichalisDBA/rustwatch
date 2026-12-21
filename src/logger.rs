@@ -33,7 +33,7 @@ impl Logger {
         })
     }
 
-    // Serialize and append one event line, then flush for durability.
+    // Serialize and append one event line, then flush the user-space buffer.
     pub fn write(&mut self, event: &Event) -> Result<(), String> {
         // Serialize as compact JSON and terminate with a newline.
         let line = serde_json::to_string(event).map_err(|err| format!("log serialize: {err}"))?;

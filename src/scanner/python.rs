@@ -3,7 +3,7 @@
 use super::util;
 use super::{magic, FileContext, Finding, Scanner};
 
-// Python shebang markers (matched case-insensitively on lowercased data).
+// Python shebang markers (matched case-sensitively on path bytes).
 const SHEBANGS: &[&[u8]] = &[
     b"#!/usr/bin/env python",
     b"#!/usr/bin/python",
@@ -104,7 +104,7 @@ impl Scanner for PythonScanner {
 
     // Inspect bytes for Python syntax, shebang, dangerous APIs, and obfuscation.
     fn scan(&self, _ctx: &FileContext, data: &[u8]) -> Vec<Finding> {
-        // Lowercase once for case-insensitive matching.
+        // Lowercase once for case-insensitive API matching.
         let lower = data.to_ascii_lowercase();
         let mut findings: Vec<Finding> = Vec::new();
         let mut add = |code: &str| {
@@ -117,25 +117,30 @@ impl Scanner for PythonScanner {
             }
         };
 
-        // Shebang is direct evidence of a Python script.
-        let shebang = util::contains_any(&lower, SHEBANGS);
+        // Shebang is direct case-sensitive evidence of a Python script.
+        let shebang = util::contains_any(data, SHEBANGS);
         if shebang {
             add("python_shebang");
         }
 
-        // Collect lightweight syntax signals from lines.
+        // Detect valid Python import statements without matching JS or prose.
         let mut has_import = util::contains_any(&lower, IMPORT_PATTERNS);
         let mut has_def = false;
         let mut has_control = false;
-        for raw_line in lower.split(|b| *b == b'\n') {
+        let mut has_print = false;
+        for raw_line in data.split(|b| *b == b'\n') {
             let line = util::trim_ascii_start(raw_line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
             // Python function/class definitions end with a colon.
             if (line.starts_with(b"def ") || line.starts_with(b"class ")) && line.contains(&b':') {
                 has_def = true;
             }
-            // Python-specific block/control keywords at line start.
+            // Exact lowercase Python control keywords at line start.
             if line.starts_with(b"elif ")
-                || line.starts_with(b"except ")
+                || line.starts_with(b"except")
                 || line == b"try:"
                 || line == b"finally:"
                 || line.starts_with(b"return ")
@@ -143,13 +148,16 @@ impl Scanner for PythonScanner {
                 || line.starts_with(b"lambda ")
                 || line.starts_with(b"with ")
                 || line.starts_with(b"raise ")
-                || line.starts_with(b"import ")
-                || line.starts_with(b"from ")
+                || ((line.starts_with(b"if ") || line.starts_with(b"for ")) && line.ends_with(b":"))
             {
                 has_control = true;
             }
-            // import/from lines strengthen the import signal.
-            if line.starts_with(b"import ") || line.starts_with(b"from ") {
+            // print(...) strengthens weak Python syntax together with imports.
+            if line.starts_with(b"print(") {
+                has_print = true;
+            }
+            // Parse import grammar separately from prose/JavaScript.
+            if strict_python_import_line(line) {
                 has_import = true;
             }
         }
@@ -196,7 +204,7 @@ impl Scanner for PythonScanner {
         let obfuscated = (has_exec && (has_decode || hex_escapes >= 4 || chr_count >= 4))
             || (has_decode && long_b64);
 
-        // Count distinct syntax categories for non-obfuscated Python scripts.
+        // Count independent syntax categories for non-obfuscated scripts.
         let mut categories = 0;
         if has_import {
             categories += 1;
@@ -210,10 +218,13 @@ impl Scanner for PythonScanner {
         if has_main {
             categories += 1;
         }
+        if has_print && has_import {
+            categories += 1;
+        }
         let code_detected = shebang || strong_api || obfuscated || categories >= 2;
 
         // Emit code and obfuscation findings only with Python evidence.
-        if !shebang && code_detected {
+        if code_detected {
             add("python_code");
         }
         if obfuscated {
@@ -221,7 +232,6 @@ impl Scanner for PythonScanner {
         }
 
         // Emit dangerous API tokens only when Python code is present.
-        let has_dangerous = !dangerous_hits.is_empty();
         if code_detected {
             for name in &dangerous_hits {
                 add(&format!("dangerous_python_token:{name}"));
@@ -237,13 +247,126 @@ impl Scanner for PythonScanner {
             }
         }
 
-        // Flag executable Python embedded inside a recognized image.
-        let kind = magic::sniff(data);
-        if magic::is_image(kind) && (shebang || code_detected || has_dangerous) {
+        // Align image label with the same code evidence required for Python findings.
+        let image = magic::is_image(magic::sniff_signature(data));
+        if image && (shebang || code_detected) {
             add("image_polyglot");
         }
-
         findings
+    }
+}
+
+// Return true for a valid Python import/from-import line, rejecting JS/prose.
+fn strict_python_import_line(line: &[u8]) -> bool {
+    // Only statements starting with keyword import/from are candidates.
+    if let Some(rest) = line.strip_prefix(b"import ") {
+        // Evaluate only the first semicolon-separated statement.
+        let stmt = rest.split(|b| *b == b';').next().unwrap_or(rest);
+        let stmt = stmt.split(|b| *b == b'#').next().unwrap_or(stmt);
+        return valid_import_list(stmt);
+    }
+    if let Some(rest) = line.strip_prefix(b"from ") {
+        // Python requires `from <module> import <names>`.
+        let Some(import_pos) = util::find(rest, b" import ") else {
+            return false;
+        };
+        let module = &rest[..import_pos];
+        let names = &rest[import_pos + 8..];
+        let names = names.split(|b| *b == b';').next().unwrap_or(names);
+        return valid_module_path(module) && valid_import_list(names);
+    }
+    false
+}
+
+// Validate comma-separated module/name tokens allowing `as` aliases.
+fn valid_import_list(bytes: &[u8]) -> bool {
+    // Trim whitespace and split on commas.
+    let text = trim_ascii(bytes);
+    if text.is_empty() || text.contains(&b'\'') || text.contains(&b'"') {
+        return false;
+    }
+    for part in text.split(|b| *b == b',') {
+        let part = trim_ascii(part);
+        if part.is_empty() || part.iter().any(|b| matches!(b, b'{' | b'}' | b'[' | b']')) {
+            return false;
+        }
+        // Allow identifier, dotted names, `as alias`, and wildcard import.
+        let words: Vec<&[u8]> = part
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.is_empty() || words.len() > 3 {
+            return false;
+        }
+        if !valid_dotted_ident(words[0]) {
+            return false;
+        }
+        if words.len() >= 2 && (words[1] != b"as" || words.len() != 3 || !valid_ident(words[2])) {
+            return false;
+        }
+    }
+    true
+}
+
+// Validate a `from <module>` dotted path.
+fn valid_module_path(bytes: &[u8]) -> bool {
+    // Module path may be dotted identifiers or relative dots.
+    let module = trim_ascii(bytes);
+    if module.is_empty() || module.contains(&b'\'') || module.contains(&b'"') {
+        return false;
+    }
+    let trimmed = module.trim_ascii_start_dots();
+    if trimmed.is_empty() {
+        return true;
+    }
+    valid_dotted_ident(trimmed)
+}
+
+// Validate an identifier dotted path.
+fn valid_dotted_ident(bytes: &[u8]) -> bool {
+    // Each dot-separated piece must be a valid Python identifier.
+    bytes.split(|b| *b == b'.').all(valid_ident)
+}
+
+// Validate one ASCII Python identifier.
+fn valid_ident(bytes: &[u8]) -> bool {
+    // Empty is invalid; first char letter/underscore; rest alnum/underscore.
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+// Trim ASCII whitespace from both ends.
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    // Remove leading and trailing whitespace bytes.
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    &bytes[start..end]
+}
+
+// Helper trait for trimming leading dots of relative module paths.
+trait TrimDots {
+    // Remove leading dot bytes.
+    fn trim_ascii_start_dots(&self) -> &[u8];
+}
+
+impl TrimDots for [u8] {
+    // Skip leading dot bytes (relative Python imports).
+    fn trim_ascii_start_dots(&self) -> &[u8] {
+        let mut i = 0;
+        while i < self.len() && self[i] == b'.' {
+            i += 1;
+        }
+        &self[i..]
     }
 }
 
@@ -274,6 +397,7 @@ mod tests {
         // Shebang and normal Python syntax are detected.
         let codes = scan(b"#!/usr/bin/env python3\nimport os\nprint(os.getcwd())\n");
         assert!(codes.contains(&"python_shebang".to_string()));
+        assert!(codes.contains(&"python_code".to_string()));
         assert!(!codes.contains(&"dangerous_python_token:os_system".to_string()));
     }
 
@@ -329,8 +453,10 @@ mod tests {
     }
 
     #[test]
-    fn ignores_plain_text_and_binary_noise() {
-        // Plain prose and random binary do not trigger Python detection.
+    fn ignores_prose_javascript_and_binary_noise() {
+        // Prose, JavaScript imports, and random binary do not trigger Python.
+        assert!(scan(b"From the team, thanks for visiting.\n").is_empty());
+        assert!(scan(b"import App from './app.js';\n").is_empty());
         assert!(scan(b"hello world, this is a normal text file").is_empty());
         assert!(scan(&[0x00, 0xff, 0x10, 0x88, 0x01, 0x02]).is_empty());
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];

@@ -112,6 +112,47 @@ const COMMAND_PREFIXES: &[&[u8]] = &[
     b"source ",
 ];
 
+// Weak syntax evidence collected only from coherent ASCII text lines.
+#[derive(Default)]
+struct WeakEvidence {
+    has_if: bool,
+    has_loop: bool,
+    has_function: bool,
+    has_var: bool,
+    has_control: bool,
+    has_substitution: bool,
+    has_redirect: bool,
+    command_lines: u8,
+    has_operator: bool,
+}
+
+impl WeakEvidence {
+    // Count distinct shell syntax categories.
+    fn categories(&self) -> u8 {
+        // Fold boolean categories into one bounded count.
+        [
+            self.has_if,
+            self.has_loop,
+            self.has_function,
+            self.has_var,
+            self.has_control,
+            self.has_substitution,
+            self.has_redirect,
+        ]
+        .iter()
+        .filter(|flag| **flag)
+        .count() as u8
+    }
+
+    // Decide weak shell code from syntax categories and command lines.
+    fn is_shell_code(&self) -> bool {
+        // Strong syntax categories or command/operator combinations suffice.
+        self.categories() >= 2
+            || (self.command_lines >= 1 && self.has_operator)
+            || (self.categories() >= 1 && self.command_lines >= 2)
+    }
+}
+
 // Shell scanner implementation.
 pub struct ShellScanner;
 
@@ -123,7 +164,7 @@ impl Scanner for ShellScanner {
 
     // Inspect bytes for shell syntax, dangerous commands, and obfuscation.
     fn scan(&self, _ctx: &FileContext, data: &[u8]) -> Vec<Finding> {
-        // Lowercase once for case-insensitive matching.
+        // Lowercase once for token/obfuscation matching.
         let lower = data.to_ascii_lowercase();
         let mut findings: Vec<Finding> = Vec::new();
         let mut add = |code: &str| {
@@ -143,115 +184,11 @@ impl Scanner for ShellScanner {
         let strong = util::contains_any(&lower, STRONG_PATTERNS)
             || has_download_pipe(&lower)
             || has_decode_pipe(&lower)
-            || util::contains(&lower, b"$ifs")
-            || util::contains(&lower, b"${ifs}");
+            || has_text_line_pattern(&lower, &[b"$ifs", b"${ifs}"]);
 
-        // Scan lines for shell syntax categories and command-line patterns.
-        let mut syntax_categories = 0u8;
-        let mut command_lines = 0u8;
-        let mut has_operator = false;
-        let mut has_loop = false;
-        let mut has_if = false;
-        let mut has_function = false;
-        let mut has_var_export = false;
-        let mut has_control = false;
-        let mut has_substitution = false;
-        let mut has_redirect = false;
-        for raw_line in lower.split(|b| *b == b'\n') {
-            let line = util::trim_ascii_start(raw_line);
-            if line.is_empty() {
-                continue;
-            }
-            // Detect shell control-flow keywords at line start.
-            if line.starts_with(b"if [")
-                || line.starts_with(b"if [[")
-                || line.starts_with(b"if test ")
-            {
-                has_if = true;
-            }
-            if (line.starts_with(b"for ")
-                && (util::contains(line, b" in ") || util::contains(line, b" do")))
-                || line.starts_with(b"while ")
-                || line.starts_with(b"until ")
-            {
-                has_loop = true;
-            }
-            if (line.starts_with(b"function ") && line.contains(&b'{'))
-                || util::contains(line, b"() {")
-            {
-                has_function = true;
-            }
-            if line.starts_with(b"export ")
-                || line.starts_with(b"local ")
-                || line.starts_with(b"readonly ")
-                || line.starts_with(b"declare ")
-            {
-                has_var_export = true;
-            }
-            if line.starts_with(b"set -")
-                || line.starts_with(b"trap ")
-                || line.starts_with(b"source ")
-                || line.starts_with(b"exit ")
-                || line == b"fi"
-                || line.starts_with(b"then")
-                || line.starts_with(b"else")
-                || line == b"done"
-                || line == b"esac"
-            {
-                has_control = true;
-            }
-            // Shell operators and command substitution.
-            if line.windows(2).any(|w| w == b"$(") || line.contains(&b'`') {
-                has_substitution = true;
-            }
-            if util::contains(line, b"2>&1")
-                || util::contains(line, b">/dev/null")
-                || util::contains(line, b">&")
-                || util::contains(line, b">>")
-            {
-                has_redirect = true;
-            }
-            let line_operator = line.contains(&b'|')
-                || line.contains(&b'>')
-                || line.contains(&b';')
-                || line.contains(&b'&')
-                || line.contains(&b'$');
-            if line_operator {
-                has_operator = true;
-            }
-            // Lines that start with common shell commands count as command evidence.
-            if COMMAND_PREFIXES.iter().any(|p| line.starts_with(p)) {
-                command_lines = command_lines.saturating_add(1);
-                if line_operator {
-                    has_operator = true;
-                }
-            }
-            // Variable assignment at line start (`NAME=value`) is shell-like.
-            if is_var_assignment(line) {
-                has_var_export = true;
-            }
-        }
-
-        // Fold distinct syntax categories into a compact count.
-        for flag in [
-            has_if,
-            has_loop,
-            has_function,
-            has_var_export,
-            has_control,
-            has_substitution,
-            has_redirect,
-        ] {
-            if flag {
-                syntax_categories = syntax_categories.saturating_add(1);
-            }
-        }
-
-        // Shell code evidence from shebang, strong snippets, or combined syntax/commands.
-        let shell_code = strong
-            || syntax_categories >= 2
-            || (command_lines >= 1 && has_operator)
-            || (syntax_categories >= 1 && command_lines >= 2);
+        // Weak syntax is collected only from coherent ASCII text lines.
+        let weak = collect_weak_evidence(data);
+        let shell_code = strong || weak.is_shell_code();
         let code_detected = shebang || shell_code;
 
         // Record shell code evidence.
@@ -264,6 +201,10 @@ impl Scanner for ShellScanner {
 
         // Obfuscation indicators (base64/hex/IFS/eval substitution).
         let hex_escapes = util::hex_escape_count(data);
+        let has_printf = util::contains(&lower, b"printf ");
+        let has_eval = util::contains(&lower, b"eval ");
+        let has_pipe_shell = util::contains(&lower, b"| sh") || util::contains(&lower, b"| bash");
+        let has_substitution = weak.has_substitution || util::contains(&lower, b"$(");
         let obfuscated = util::contains_any(
             &lower,
             &[
@@ -275,11 +216,8 @@ impl Scanner for ShellScanner {
                 b"eval \"$(",
                 b"eval $((",
             ],
-        ) || (hex_escapes >= 2 && util::contains(&lower, b"printf "))
-            || (util::contains(&lower, b"eval ")
-                && (has_substitution
-                    || util::contains(&lower, b"| sh")
-                    || util::contains(&lower, b"| bash")));
+        ) || (hex_escapes >= 2 && has_printf)
+            || (has_eval && (has_substitution || has_pipe_shell));
         if code_detected && obfuscated {
             add("shell_obfuscated");
         }
@@ -294,8 +232,7 @@ impl Scanner for ShellScanner {
         }
 
         // Flag shell code embedded inside a recognized image.
-        let kind = magic::sniff(data);
-        if magic::is_image(kind) && code_detected {
+        if magic::is_image(magic::sniff_signature(data)) && code_detected {
             add("image_polyglot");
         }
 
@@ -303,11 +240,115 @@ impl Scanner for ShellScanner {
     }
 }
 
-// Check for download-to-shell pipelines on a single line.
+// Collect weak syntax evidence from coherent printable ASCII lines only.
+fn collect_weak_evidence(data: &[u8]) -> WeakEvidence {
+    // Accumulate shell syntax only on plausible text lines.
+    let mut ev = WeakEvidence::default();
+    for raw_line in data.split(|b| *b == b'\n') {
+        let line = util::trim_ascii_start(raw_line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Skip non-text or empty lines; avoids binary-noise false positives.
+        if line.is_empty() || !is_ascii_text_line(line) {
+            continue;
+        }
+        let mut shell_context = false;
+
+        // Detect shell control-flow keywords at line start.
+        if line.starts_with(b"if [") || line.starts_with(b"if [[") || line.starts_with(b"if test ")
+        {
+            ev.has_if = true;
+            shell_context = true;
+        }
+        if (line.starts_with(b"for ")
+            && (util::contains(line, b" in ") || util::contains(line, b" do")))
+            || line.starts_with(b"while ")
+            || line.starts_with(b"until ")
+        {
+            ev.has_loop = true;
+            shell_context = true;
+        }
+        if line.starts_with(b"function ") && !line.contains(&b'(') || util::contains(line, b"() {")
+        {
+            ev.has_function = true;
+            shell_context = true;
+        }
+        if line.starts_with(b"export ")
+            || line.starts_with(b"local ")
+            || line.starts_with(b"readonly ")
+            || line.starts_with(b"declare ")
+        {
+            ev.has_var = true;
+            shell_context = true;
+        }
+        if line.starts_with(b"set -")
+            || line.starts_with(b"trap ")
+            || line.starts_with(b"source ")
+            || line.starts_with(b"exit ")
+            || line == b"fi"
+            || line == b"then"
+            || line.starts_with(b"then ")
+            || line == b"else"
+            || line.starts_with(b"else ")
+            || line == b"done"
+            || line == b"esac"
+        {
+            ev.has_control = true;
+            shell_context = true;
+        }
+        // Variable assignments and command lines provide shell context.
+        if is_var_assignment(line) {
+            ev.has_var = true;
+            shell_context = true;
+        }
+        if COMMAND_PREFIXES
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            ev.command_lines = ev.command_lines.saturating_add(1);
+            shell_context = true;
+        }
+        // Substitution/redirections only count on shell-context lines.
+        if shell_context {
+            if line.windows(2).any(|w| w == b"$(") || line.contains(&b'`') {
+                ev.has_substitution = true;
+            }
+            if util::contains(line, b"2>&1")
+                || util::contains(line, b">/dev/null")
+                || util::contains(line, b">&")
+                || util::contains(line, b">>")
+                || line.contains(&b'>')
+                || line.contains(&b'<')
+            {
+                ev.has_redirect = true;
+            }
+            if line.contains(&b'|')
+                || line.contains(&b'>')
+                || line.contains(&b';')
+                || line.contains(&b'&')
+                || line.contains(&b'$')
+            {
+                ev.has_operator = true;
+            }
+        }
+    }
+    ev
+}
+
+// Return true when a line contains only printable ASCII and whitespace.
+fn is_ascii_text_line(line: &[u8]) -> bool {
+    // Reject NUL, non-ASCII, and control bytes.
+    line.iter()
+        .all(|byte| matches!(byte, b'\t' | b'\r' | 0x20..=0x7e))
+}
+
+// Check for download-to-shell pipelines on a coherent ASCII line.
 fn has_download_pipe(lower: &[u8]) -> bool {
     // Inspect each line for curl/wget piped into a shell.
     for raw_line in lower.split(|b| *b == b'\n') {
         let line = util::trim_ascii_start(raw_line);
+        if !is_ascii_text_line(line) {
+            continue;
+        }
         if !(util::contains(line, b"curl ") || util::contains(line, b"wget ")) {
             continue;
         }
@@ -328,11 +369,14 @@ fn has_download_pipe(lower: &[u8]) -> bool {
     false
 }
 
-// Check for base64/xxd decode piped into a shell.
+// Check for base64/xxd decode piped into a shell on a coherent ASCII line.
 fn has_decode_pipe(lower: &[u8]) -> bool {
     // Inspect each line for decode commands piped to sh/bash.
     for raw_line in lower.split(|b| *b == b'\n') {
         let line = util::trim_ascii_start(raw_line);
+        if !is_ascii_text_line(line) {
+            continue;
+        }
         if !(util::contains(line, b"base64 -d")
             || util::contains(line, b"base64 --decode")
             || util::contains(line, b"xxd -r"))
@@ -345,6 +389,18 @@ fn has_decode_pipe(lower: &[u8]) -> bool {
                 || util::contains(line, b"|sh")
                 || util::contains(line, b"|bash"))
         {
+            return true;
+        }
+    }
+    false
+}
+
+// Check for a pattern on a coherent printable ASCII line.
+fn has_text_line_pattern(data: &[u8], patterns: &[&[u8]]) -> bool {
+    // Each candidate line must be entirely printable text.
+    for raw_line in data.split(|b| *b == b'\n') {
+        let line = util::trim_ascii_start(raw_line);
+        if is_ascii_text_line(line) && util::contains_any(line, patterns) {
             return true;
         }
     }
@@ -448,13 +504,16 @@ mod tests {
     }
 
     #[test]
-    fn ignores_normal_text_and_javascript() {
-        // Prose and ordinary JS-ish syntax do not trigger shell detection.
+    fn ignores_normal_text_javascript_and_binary_punctuation() {
+        // Prose, ordinary JS, and binary noise with stray shell punctuation stay clean.
         assert!(scan(b"Hello, this is a normal text file with punctuation.").is_empty());
         assert!(scan(b"function add(a, b) { return a + b; }\nconsole.log(add(1, 2));").is_empty());
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         jpeg.extend_from_slice(b"just image metadata");
         assert!(scan(&jpeg).is_empty());
+        let mut png_noise = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_noise.extend_from_slice(b"\x60bad`bytes>&>>$(more\xff");
+        assert!(scan(&png_noise).is_empty());
     }
 
     #[test]

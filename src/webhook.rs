@@ -1,15 +1,25 @@
-//! Background webhook delivery worker.
+//! Background webhook delivery worker with bounded queue.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::Event;
 
+// Bounded webhook queue size (events waiting for HTTP delivery).
+const WEBHOOK_QUEUE_CAPACITY: usize = 256;
+// Minimum interval between repeated overload/disconnect warnings.
+const WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
 // Non-blocking alert sender backed by one background worker thread.
 pub struct AlertSender {
-    tx: Option<Sender<Event>>,
+    tx: Option<SyncSender<Event>>,
+    dropped_full: Arc<AtomicU64>,
+    dropped_disconnected: Arc<AtomicU64>,
+    last_warning: Arc<Mutex<Option<Instant>>>,
 }
 
 impl AlertSender {
@@ -18,12 +28,21 @@ impl AlertSender {
         webhook_url: Option<String>,
         headers: HashMap<String, String>,
     ) -> Result<Self, String> {
+        // Counters/warning state are shared with the sender; worker exits on drop.
+        let dropped_full = Arc::new(AtomicU64::new(0));
+        let dropped_disconnected = Arc::new(AtomicU64::new(0));
+        let last_warning = Arc::new(Mutex::new(None));
         // No webhook configured: sender becomes a no-op.
         let Some(url) = webhook_url else {
-            return Ok(Self { tx: None });
+            return Ok(Self {
+                tx: None,
+                dropped_full,
+                dropped_disconnected,
+                last_warning,
+            });
         };
-        // Create a single bounded-work channel and background worker.
-        let (tx, rx) = mpsc::channel::<Event>();
+        // Create a bounded queue and one background delivery thread.
+        let (tx, rx) = mpsc::sync_channel::<Event>(WEBHOOK_QUEUE_CAPACITY);
         thread::Builder::new()
             .name("rustwatch-webhook".to_string())
             .spawn(move || {
@@ -59,15 +78,55 @@ impl AlertSender {
                 }
             })
             .map_err(|err| format!("cannot start webhook worker: {err}"))?;
-        Ok(Self { tx: Some(tx) })
+        Ok(Self {
+            tx: Some(tx),
+            dropped_full,
+            dropped_disconnected,
+            last_warning,
+        })
     }
 
-    // Queue an event for webhook delivery without blocking the watcher.
+    // Queue an event without blocking; drop counts are observable on overload.
     pub fn send(&self, event: Event) {
-        // Ignore send errors if the worker has exited.
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(event);
+        // Ignore when webhook delivery is disabled.
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        match tx.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_event)) => {
+                // Queue is full: preserve queued events and count the drop.
+                self.dropped_full.fetch_add(1, Ordering::Relaxed);
+                self.warn_throttled("webhook queue full; dropping webhook copy", true);
+            }
+            Err(TrySendError::Disconnected(_event)) => {
+                // Worker is gone: distinguish from a full queue.
+                self.dropped_disconnected.fetch_add(1, Ordering::Relaxed);
+                self.warn_throttled("webhook worker disconnected; dropping webhook copy", false);
+            }
         }
+    }
+
+    // Print a rate-limited warning for dropped webhook copies.
+    fn warn_throttled(&self, message: &str, full_queue: bool) {
+        // Lock only for the tiny warning interval check.
+        let Ok(mut guard) = self.last_warning.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let should_warn = guard
+            .map(|last| now.duration_since(last) >= WARNING_INTERVAL)
+            .unwrap_or(true);
+        if !should_warn {
+            return;
+        }
+        *guard = Some(now);
+        let count = if full_queue {
+            self.dropped_full.load(Ordering::Relaxed)
+        } else {
+            self.dropped_disconnected.load(Ordering::Relaxed)
+        };
+        eprintln!("rustwatch: {message} (count: {count})");
     }
 }
 
@@ -76,19 +135,24 @@ mod tests {
     use super::*;
     use crate::event::new_event;
 
-    #[test]
-    fn no_url_creates_log_only_sender() {
-        // Without webhook URL, sender accepts events without spawning errors.
-        let sender = AlertSender::new(None, HashMap::new()).expect("sender");
-        assert!(sender.tx.is_none());
-        sender.send(new_event(
+    // Build a no-op event for webhook tests.
+    fn sample_event() -> Event {
+        new_event(
             "filename_match",
             "/x.php",
             vec!["extension:php".into()],
             None,
             None,
             None,
-        ));
+        )
+    }
+
+    #[test]
+    fn no_url_creates_log_only_sender() {
+        // Without webhook URL, sender accepts events without spawning errors.
+        let sender = AlertSender::new(None, HashMap::new()).expect("sender");
+        assert!(sender.tx.is_none());
+        sender.send(sample_event());
     }
 
     #[test]
@@ -107,5 +171,41 @@ mod tests {
         assert_eq!(parsed["event"], "content_match");
         assert_eq!(parsed["reasons"][1], "php:image_polyglot");
         assert_eq!(parsed["magic"], "jpeg");
+    }
+
+    #[test]
+    fn full_queue_drops_without_blocking_and_counts() {
+        // A full channel returns immediately and increments the full counter.
+        let (tx, rx) = mpsc::sync_channel::<Event>(2);
+        let sender = AlertSender {
+            tx: Some(tx),
+            dropped_full: Arc::new(AtomicU64::new(0)),
+            dropped_disconnected: Arc::new(AtomicU64::new(0)),
+            last_warning: Arc::new(Mutex::new(None)),
+        };
+        sender.send(sample_event());
+        sender.send(sample_event());
+        sender.send(sample_event());
+        assert_eq!(sender.dropped_full.load(Ordering::Relaxed), 1);
+        // Receiver still holds the first two queued events.
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn disconnected_worker_is_counted_separately() {
+        // Dropping the receiver increments the disconnected counter only.
+        let (tx, rx) = mpsc::sync_channel::<Event>(2);
+        drop(rx);
+        let sender = AlertSender {
+            tx: Some(tx),
+            dropped_full: Arc::new(AtomicU64::new(0)),
+            dropped_disconnected: Arc::new(AtomicU64::new(0)),
+            last_warning: Arc::new(Mutex::new(None)),
+        };
+        sender.send(sample_event());
+        assert_eq!(sender.dropped_full.load(Ordering::Relaxed), 0);
+        assert_eq!(sender.dropped_disconnected.load(Ordering::Relaxed), 1);
     }
 }

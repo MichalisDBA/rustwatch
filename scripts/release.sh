@@ -14,9 +14,9 @@ fi
 
 # Run the project quality gates before packaging.
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 
 # Verify the binary reports the expected version.
 BIN_VERSION="$(./target/release/rustwatch --version)"
@@ -33,6 +33,7 @@ mkdir -p "$PKG"
 cp target/release/rustwatch "$PKG/rustwatch"
 cp Cargo.toml Cargo.lock README.md AGENTS.md config.example.json "$PKG/"
 cp -R src tests scripts docs "$PKG/"
+rustc -vV > "$PKG/RUST_TOOLCHAIN.txt"
 
 # Create versioned artifacts under dist/.
 mkdir -p dist

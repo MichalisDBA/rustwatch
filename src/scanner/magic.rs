@@ -4,6 +4,25 @@ use super::php;
 
 // Sniff common image and file signatures from the first bytes.
 pub fn sniff(data: &[u8]) -> &'static str {
+    // Check known binary signatures first.
+    let signature = sniff_signature(data);
+    if signature != "unknown" {
+        return signature;
+    }
+    // Report PHP when direct PHP markers are present in an otherwise unknown file.
+    if php::has_php_evidence(data) {
+        return "php";
+    }
+    // Report printable text files separately from unknown binary data.
+    if is_probably_text(data) {
+        return "text";
+    }
+    // Fallback when no known signature matches.
+    "unknown"
+}
+
+// Sniff only known binary signatures (no content fallback scans).
+pub fn sniff_signature(data: &[u8]) -> &'static str {
     // JPEG SOI marker followed by a marker prefix.
     if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return "jpeg";
@@ -28,8 +47,8 @@ pub fn sniff(data: &[u8]) -> &'static str {
     if data.starts_with(&[b'I', b'I', 0x2A, 0x00]) || data.starts_with(&[b'M', b'M', 0x00, 0x2A]) {
         return "tiff";
     }
-    // ISO Base Media `ftyp` box used by HEIC/HEIF.
-    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+    // ISO Base Media `ftyp` box: accept only HEIC/HEIF brands.
+    if is_heic_brand(data) {
         return "heic";
     }
     // Document and executable signatures for context only.
@@ -42,16 +61,30 @@ pub fn sniff(data: &[u8]) -> &'static str {
     if data.starts_with(&[b'P', b'K', 0x03, 0x04]) {
         return "zip";
     }
-    // Report PHP when direct PHP markers are present in an otherwise unknown file.
-    if php::has_php_evidence(data) {
-        return "php";
-    }
-    // Report printable text files separately from unknown binary data.
-    if is_probably_text(data) {
-        return "text";
-    }
-    // Fallback when no known signature matches.
+    // Fallback for unknown or non-image binary formats.
     "unknown"
+}
+
+// Validate ftyp box and brand before labeling a file as HEIC/HEIF.
+fn is_heic_brand(data: &[u8]) -> bool {
+    // Need a complete ftyp box header and 4-byte major brand.
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return false;
+    }
+    // Only known HEIC/HEIF brands count; generic MP4 brands stay unknown.
+    matches!(
+        &data[8..12],
+        b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"hevm"
+            | b"hevs"
+            | b"mif1"
+            | b"msf1"
+    )
 }
 
 // Return true when bytes look like printable text rather than binary.
@@ -98,6 +131,7 @@ mod tests {
         assert_eq!(sniff(b"BM1234"), "bmp");
         assert_eq!(sniff(b"II*\0"), "tiff");
         assert_eq!(sniff(b"\0\0\0\x18ftypheic"), "heic");
+        assert_eq!(sniff_signature(b"\0\0\0\x18ftypisom"), "unknown");
     }
 
     #[test]

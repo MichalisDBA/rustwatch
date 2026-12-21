@@ -359,13 +359,15 @@ dependencies = [
 
 [[package]]
 name = "rustwatch"
-version = "0.4.0"
+version = "0.4.5"
 dependencies = [
  "inotify",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
  "ureq",
+ "url",
 ]
 
 [[package]]
