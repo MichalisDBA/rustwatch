@@ -1,0 +1,394 @@
+# rustwatch — Running the Binary, Usage & Requirements
+
+`rustwatch` is a lightweight Linux file/directory watcher. It watches configured paths with inotify, alerts on PHP-like filenames/extensions, optionally scans newly created files for embedded PHP/polyglot payloads, writes JSONL events, and posts generic webhook alerts.
+
+## 1. Requirements to run the binary
+
+The prebuilt release binary is **standalone**: it needs no PHP, Python, database, YARA, ClamAV, libmagic, or external scanner at runtime.
+
+### Runtime requirements
+
+- **Linux with inotify** (kernel 2.6.13+; included in all modern distributions)
+- **x86_64** for the prebuilt release binary (other architectures must build from source)
+- **glibc 2.34 or newer** and **`libgcc_s.so.1`** for the prebuilt release binary
+- Read permission on watched directories; **root** is recommended so the web/PHP user cannot stop the watcher
+- Writable path for the JSONL log file (parent directories are created automatically)
+- Outbound HTTPS access only if `webhook_url` is configured
+- No installation step is normally needed on supported distributions — extract the tarball, make sure the binary is executable, and run it
+
+The prebuilt binary links only `libc.so.6` (glibc 2.34+) and `libgcc_s.so.1`; both are present on supported desktop/server installations.
+
+### Prebuilt binary compatibility and runtime packages by distribution
+
+| Distribution family | Prebuilt binary runs? | Packages needed to run (if missing) |
+|---|---|---|
+| Ubuntu 22.04+ | Yes | `sudo apt-get install -y libc6 libgcc-s1` (usually preinstalled) |
+| Debian 12+ | Yes | `sudo apt-get install -y libc6 libgcc-s1` (usually preinstalled) |
+| RHEL / Rocky / AlmaLinux 9+ | Yes | `sudo dnf install -y glibc libgcc` (usually preinstalled) |
+| Fedora (current releases) | Yes | `sudo dnf install -y glibc libgcc` (usually preinstalled) |
+| Arch Linux / Manjaro | Yes | `sudo pacman -S --needed glibc libgcc` (usually preinstalled) |
+| openSUSE Tumbleweed / Leap 15.6+ | Yes | `sudo zypper install -y glibc libgcc_s1` (usually preinstalled) |
+| Ubuntu 20.04, Debian 11, RHEL/Rocky/AlmaLinux 8, Amazon Linux 2 | **No — glibc too old** | Build from source included in the tarball (section 3) |
+| Alpine Linux or another musl distribution | **No — glibc binary incompatible** | Build from source on that machine (section 3) |
+| ARM64 / aarch64, ARMv7, other architectures | **No — prebuilt is x86_64** | Build from source on that machine (section 3) |
+| Containers based on the above | Same as host distribution | Same as above; use a glibc-based image for the prebuilt binary |
+
+Check the glibc version on a machine with:
+
+```bash
+ldd --version | head -n 1
+```
+
+**Bottom line:** on modern glibc x86_64 distributions you only need the Linux kernel and the already-installed `glibc`/`libgcc_s` libraries. On older glibc, musl, or non-x86_64 systems, extract the release tarball and compile the included source on that machine.
+
+### Quick run (after extraction)
+
+```bash
+tar -xzf rustwatch-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.1.0
+./rustwatch --version
+# rustwatch 0.1.0
+
+# Validate and run with your JSON config
+./rustwatch --config /path/to/config.json --check-config
+./rustwatch --config /path/to/config.json
+```
+
+The binary is already executable in the archive; `chmod +x rustwatch` is only needed if your extraction tool loses permissions.
+
+### Build requirements (fresh machine)
+
+To compile from source you need:
+
+- Rust stable toolchain (installed with `rustup`; works on all major Linux distributions)
+- C compiler/linker (`gcc` or `clang`), `make`
+- `curl` and CA certificates for downloading Rust and crates
+- `perl` if missing on a minimal RHEL-family installation
+
+Install Rust from scratch:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --profile minimal --default-toolchain stable
+source "$HOME/.cargo/env"
+rustc --version
+cargo --version
+```
+
+Install build prerequisites by distribution:
+
+```bash
+# Debian / Ubuntu
+sudo apt-get update
+sudo apt-get install -y build-essential curl ca-certificates
+
+# RHEL / Rocky Linux / AlmaLinux / Fedora
+sudo dnf install -y gcc gcc-c++ make perl curl ca-certificates
+# (or: sudo dnf group install -y "Development Tools")
+
+# Arch Linux / Manjaro
+sudo pacman -S --needed base-devel curl ca-certificates
+
+# openSUSE / SLES
+sudo zypper install -y -t pattern devel_basis
+sudo zypper install -y curl ca-certificates
+
+# Alpine Linux (builds a musl-linked binary on Alpine)
+sudo apk add build-base curl ca-certificates
+```
+
+For other distributions, install the equivalent C toolchain (`gcc`/`clang`, `make`, `perl`), `curl`, and `ca-certificates`.
+
+## 2. Install from a release tarball
+
+Each release `.tar.gz` contains:
+
+- `rustwatch` — compiled binary for the release target
+- `Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `scripts/` — complete source tree
+- `README.md`, `AGENTS.md`, `docs/`, `config.example.json`
+
+```bash
+# Verify checksum
+sha256sum -c rustwatch-v0.1.0-x86_64-unknown-linux-gnu.sha256
+
+# Extract
+tar -xzf rustwatch-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.1.0
+
+# Confirm binary and version
+./rustwatch --version
+./rustwatch --list-scanners
+
+# Install system-wide (optional)
+sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
+```
+
+### Rebuild on another machine
+
+The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
+
+```bash
+cd rustwatch-v0.1.0
+cargo test --locked
+cargo build --release --locked
+./target/release/rustwatch --version
+```
+
+## 3. Compile from source (from scratch)
+
+```bash
+# 1. Enter the repository or extracted release directory
+cd rustwatch
+
+# 2. Format, lint, test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+
+# 3. Build optimized release binary
+cargo build --release --locked
+./target/release/rustwatch --version
+
+# 4. Build a versioned binary + release tarball containing source
+./scripts/release.sh
+# Outputs under dist/:
+#   rustwatch-v<version>-<target>
+#   rustwatch-v<version>-<target>.tar.gz
+#   rustwatch-v<version>-<target>.sha256
+```
+
+## 4. Configuration
+
+Create `/etc/rustwatch.json` (root-owned, `chmod 600` if it contains webhook secrets or custom headers):
+
+```bash
+sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
+{
+  "watch": [
+    {
+      "path": "/var/www/example/uploads",
+      "recursive": true,
+      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_names": [".user.ini", ".htaccess"],
+      "scan_new_files": true,
+      "scanners": ["php"]
+    },
+    {
+      "path": "/var/www/example/assets",
+      "recursive": true,
+      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_names": [".user.ini", ".htaccess"],
+      "scan_new_files": false
+    }
+  ],
+  "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_url": "https://example.com/webhook",
+  "webhook_headers": {
+    "Authorization": "Bearer replace-with-token"
+  },
+  "max_scan_bytes": 8388608
+}
+EOF
+sudo chmod 600 /etc/rustwatch.json
+```
+
+Validate the config before starting:
+
+```bash
+rustwatch --config /etc/rustwatch.json --check-config
+```
+
+### Configuration reference
+
+| Field | Required | Default | Description |
+|---|---|---|---|
+| `watch` | Yes | — | Non-empty list of watched directory rules |
+| `watch[].path` | Yes | — | Existing directory path to watch |
+| `watch[].recursive` | No | `true` | Watch existing and newly created subdirectories |
+| `watch[].match_extensions` | No | `[]` | Case-insensitive extension list; leading dot ignored; matches final and inner extensions (e.g. `.php`, `x.php.jpg`) |
+| `watch[].match_names` | No | `[]` | Case-insensitive exact filename matches (e.g. `.user.ini`, `.htaccess`) |
+| `watch[].scan_new_files` | No | `false` | When `true`, content-scan each newly created/moved-in file regardless of extension |
+| `watch[].scanners` | No | `["php"]` when scanning enabled | Content scanner names; unknown names fail config validation |
+| `log_file` | Yes | — | JSONL log path (appended); parent directory is created if missing |
+| `webhook_url` | No | — | HTTP(S) endpoint for JSON POST alerts; without it events are log-only |
+| `webhook_headers` | No | `{}` | Optional custom headers for webhook POST requests |
+| `max_scan_bytes` | No | `8388608` (8 MB) | Maximum size of a created file that will be content-scanned |
+
+Unknown JSON fields are rejected to catch typos.
+
+### Behavior summary
+
+- Watches directories with inotify for `CREATE`, `MOVED_TO`, and `CLOSE_WRITE`.
+- **Filename match**: immediate `filename_match` event on create or move-in.
+- **Content scan enabled**: after a new file finishes writing (or immediately on move-in), it is read once up to `max_scan_bytes`, SHA-256 is computed, and the configured scanners run. No filenames/extensions are required for detection.
+- **Normal uploads**: a new file with no filename match and no scanner findings produces no log line and no webhook.
+- **No existing-file scan at startup**; only newly created/moved-in files are checked.
+- **No quarantine/delete**: log and webhook only.
+- **PHP scanner detects**:
+  - `<?php` followed by whitespace or EOF,
+  - plausible `<?=` short echo code (filters random binary false positives),
+  - PHAR/`__HALT_COMPILER` stubs,
+  - PHP embedded inside recognized images (image magic + PHP evidence → `image_polyglot`),
+  - dangerous PHP tokens when PHP content is present (`eval`, `base64_decode`, `shell_exec`, `system`, `$_POST`, `$_GET`, etc.).
+- Short open tag `<?` is not detected in v1 (`short_open_tag` is off by default in modern PHP; `<?=` is detected).
+- Obfuscated/encoded payloads without a literal PHP tag are not guaranteed to be detected.
+
+### Multiple watches
+
+Each entry in `watch` has its own matcher and scan settings. Use `scan_new_files: false` for directories where you only want filename alerts (no file reads), and `true` where uploaded files should be content-inspected.
+
+## 5. Running
+
+```bash
+# Run in foreground
+rustwatch --config /etc/rustwatch.json
+
+# Validate config only
+rustwatch --config /etc/rustwatch.json --check-config
+
+# Other commands
+rustwatch --list-scanners
+rustwatch --version
+rustwatch --help
+```
+
+### Run as a systemd service
+
+Create `/etc/systemd/system/rustwatch.service`:
+
+```ini
+[Unit]
+Description=rustwatch generic file watcher
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/rustwatch --config /etc/rustwatch.json
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/log/rustwatch
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo mkdir -p /var/log/rustwatch
+sudo chmod 700 /var/log/rustwatch
+sudo systemctl daemon-reload
+sudo systemctl enable --now rustwatch
+sudo journalctl -u rustwatch -f
+```
+
+Notes:
+- Run as root (default for systemd) or a dedicated user with read access to all watched paths and write access to the log directory.
+- If `log_file` is somewhere other than `/var/log/rustwatch`, update `ReadWritePaths` accordingly.
+- Redirect `stderr` to journald for webhook errors/skipped-file warnings (systemd captures it automatically).
+
+### Log rotation
+
+`rustwatch` appends JSONL and does not rotate logs itself. Use `logrotate` (example `/etc/logrotate.d/rustwatch`):
+
+```text
+/var/log/rustwatch/events.jsonl {
+    daily
+    rotate 14
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+```
+
+## 6. Log and webhook format
+
+JSONL log lines and webhook bodies use the same schema:
+
+```json
+{
+  "time": "2026-12-21T18:30:00Z",
+  "event": "content_match",
+  "path": "/var/www/example/uploads/photo.jpg",
+  "reasons": [
+    "php:php_open_tag",
+    "php:image_polyglot",
+    "php:dangerous_php_token:system"
+  ],
+  "size": 1024,
+  "sha256": "…64 hex chars…",
+  "magic": "jpeg"
+}
+```
+
+Event fields:
+
+| Field | Description |
+|---|---|
+| `time` | UTC timestamp (ISO-8601, seconds) |
+| `event` | `filename_match` or `content_match` |
+| `path` | Full path of the created/moved-in file |
+| `reasons` | Matched filename rule or scanner finding labels |
+| `size` | File size in bytes when available |
+| `sha256` | SHA-256 of scanned content (content matches only) |
+| `magic` | Sniffed file type (content matches only) |
+
+Webhook delivery:
+- One background worker thread; a slow/failing webhook does not block file watching.
+- Sends `POST` with `Content-Type: application/json` and any configured `webhook_headers`.
+- 5-second timeout; transport/HTTP errors are printed to stderr; no automatic retry queue (the event remains in the JSONL log).
+- Errors never print the full webhook URL.
+
+## 7. Testing and troubleshooting
+
+```bash
+# Check config
+rustwatch --config /etc/rustwatch.json --check-config
+
+# Verify scanner list
+rustwatch --list-scanners        # php
+
+# Unit + integration tests (when source available)
+cargo test --locked
+```
+
+Common checks:
+
+- **Permission denied / no events**: ensure the service user can read the watched directories; run as root if needed to catch all writes.
+- **inotify limits** (many directories):
+  ```bash
+  cat /proc/sys/fs/inotify/max_user_watches
+  cat /proc/sys/fs/inotify/max_user_instances
+  cat /proc/sys/fs/inotify/max_queued_events
+  ```
+  If needed, raise them with `sysctl` (e.g. `/etc/sysctl.d/99-rustwatch.conf`):
+  ```text
+  fs.inotify.max_user_watches = 524288
+  fs.inotify.max_queued_events = 65536
+  ```
+  Each directory uses one watch descriptor, not one per file.
+- **Overflow warnings**: a burst of events exceeded the kernel queue; increase `max_queued_events` or reduce watched churn. The warning is written to stderr/journald.
+- **Webhook not arriving**: check DNS/HTTPS connectivity from the host, `webhook_url` format (`http://` or `https://`), and journal logs for `rustwatch: webhook ...` errors. Check the JSONL log to confirm the event was detected.
+- **Large files not scanned**: files over `max_scan_bytes` are skipped with a stderr warning; filename alerts still work.
+- **PHP hidden in an image not detected**: confirm `scan_new_files: true` on that watch rule and that the payload contains a detectable PHP tag (`<?php`/`<?=`) within the file. Inspection is content-based and does not rely on the file extension.
+
+## 8. Extending scanners
+
+Scanners live in `src/scanner/` and implement the `Scanner` trait:
+
+```rust
+pub trait Scanner: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn scan(&self, ctx: &FileContext, data: &[u8]) -> Vec<Finding>;
+}
+```
+
+To add a scanner:
+1. Create `src/scanner/<name>.rs` implementing `Scanner`.
+2. Register its instance in `src/scanner/mod.rs` (`REGISTRY`).
+3. Add matching unit tests (including false-positive/binary-noise tests).
+4. Enable it by name in config: `"scanners": ["php", "<name>"]`.
+5. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `./scripts/release.sh`.
+
+No watcher core or configuration parser changes are needed.

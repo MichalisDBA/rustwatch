@@ -2,6 +2,8 @@
 
 Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created files for embedded PHP/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
 
+**Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
+
 **Current version:** `0.1.0`
 
 - One binary: `rustwatch`
@@ -152,5 +154,6 @@ src/scanner/mod.rs   Scanner trait + registry
 src/scanner/magic.rs magic-byte sniffing
 src/scanner/php.rs   built-in PHP/polyglot scanner
 scripts/release.sh   build + test + source/binary tarball packaging
+docs/USAGE.md        running the binary, per-distro requirements, config, operations
 tests/               watcher and webhook integration tests
 ```

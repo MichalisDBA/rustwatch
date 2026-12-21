@@ -32,7 +32,7 @@ PKG="$STAGE/rustwatch-v$VERSION"
 mkdir -p "$PKG"
 cp target/release/rustwatch "$PKG/rustwatch"
 cp Cargo.toml Cargo.lock README.md AGENTS.md config.example.json "$PKG/"
-cp -R src tests scripts "$PKG/"
+cp -R src tests scripts docs "$PKG/"
 
 # Create versioned artifacts under dist/.
 mkdir -p dist
