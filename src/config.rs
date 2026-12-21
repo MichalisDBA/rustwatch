@@ -23,6 +23,8 @@ fn default_true() -> bool {
 pub struct Config {
     pub watch: Vec<WatchRule>,
     pub log_file: PathBuf,
+    #[serde(default = "default_true")]
+    pub webhook_enabled: bool,
     #[serde(default)]
     pub webhook_url: Option<String>,
     #[serde(default)]
@@ -69,6 +71,16 @@ impl Config {
         // Enforce semantic constraints before use.
         config.validate()?;
         Ok(config)
+    }
+
+    // Return the webhook URL only when webhook delivery is enabled.
+    pub fn active_webhook_url(&self) -> Option<String> {
+        // Disabled switch suppresses delivery even when a URL is configured.
+        if self.webhook_enabled {
+            self.webhook_url.clone()
+        } else {
+            None
+        }
     }
 
     // Validate all configured paths, scanners, and settings.
@@ -140,7 +152,7 @@ impl Config {
 }
 
 impl WatchRule {
-    // Resolve scanner names for this rule, defaulting to ["php"] when unspecified.
+    // Resolve scanner names for this rule, defaulting to all built-in scanners when unspecified.
     pub fn effective_scanners(&self) -> Vec<String> {
         // Return empty when no content scanning is enabled.
         let scan_new = self.inspect_new_file_contents;
@@ -148,9 +160,9 @@ impl WatchRule {
         if !scan_new && !scan_modified {
             return Vec::new();
         }
-        // Use configured list, or the default built-in php scanner.
+        // Use configured list, or the default built-in scanners.
         if self.scanners.is_empty() {
-            vec!["php".to_string()]
+            scanner::default_scanner_names()
         } else {
             self.scanners.clone()
         }
@@ -202,6 +214,8 @@ mod tests {
         assert!(!cfg.watch[0].inspect_new_file_contents);
         assert!(!cfg.watch[0].watch_modifications);
         assert!(!cfg.watch[0].inspect_modified_file_contents);
+        assert!(cfg.webhook_enabled);
+        assert!(cfg.active_webhook_url().is_none());
         assert_eq!(cfg.max_scan_bytes, 8 * 1024 * 1024);
         fs::remove_dir_all(dir).ok();
     }
@@ -215,13 +229,16 @@ mod tests {
             r#", "inspect_new_file_contents": true"#,
         ))
         .expect("valid config");
-        assert_eq!(cfg.watch[0].effective_scanners(), vec!["php"]);
+        assert_eq!(
+            cfg.watch[0].effective_scanners(),
+            vec!["php", "python", "shell"]
+        );
         let mut rule = cfg.watch[0].clone();
         rule.inspect_new_file_contents = false;
         assert!(rule.effective_scanners().is_empty());
         rule.watch_modifications = true;
         rule.inspect_modified_file_contents = true;
-        assert_eq!(rule.effective_scanners(), vec!["php"]);
+        assert_eq!(rule.effective_scanners(), vec!["php", "python", "shell"]);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -295,6 +312,30 @@ mod tests {
             "\"log_file\": \"/tmp/x.jsonl\", \"webhook_url\": \"ftp://bad\"",
         );
         assert!(Config::from_json(&with_webhook).is_err());
+        fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn webhook_switch_controls_active_url() {
+        // webhook_enabled=false disables delivery while keeping URL harmless.
+        let dir = temp_dir("webhook-switch");
+        let base = minimal_json(&dir, "");
+        let with_url = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            "\"log_file\": \"/tmp/x.jsonl\", \"webhook_url\": \"https://example.com/hook\"",
+        );
+        let cfg = Config::from_json(&with_url).expect("valid config");
+        assert_eq!(
+            cfg.active_webhook_url().as_deref(),
+            Some("https://example.com/hook")
+        );
+
+        let disabled = with_url.replace(
+            "\"webhook_url\"",
+            "\"webhook_enabled\": false, \"webhook_url\"",
+        );
+        let cfg_off = Config::from_json(&disabled).expect("valid disabled webhook");
+        assert!(!cfg_off.webhook_enabled);
+        assert!(cfg_off.active_webhook_url().is_none());
         fs::remove_dir_all(dir).ok();
     }
 }

@@ -1,11 +1,11 @@
 # rustwatch
 
-Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created, moved-in, or modified files for embedded PHP/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
+Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created, moved-in, or modified files for embedded PHP, Python, or shell code/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
 
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.3.0`
+**Current version:** `0.4.0`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,14 +44,14 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.3.0
+# rustwatch 0.4.0
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.3.0-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.3.0-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.4.0-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.4.0-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -75,15 +75,16 @@ Example config (`config.example.json`):
     {
       "path": "/path/to/directory",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php"]
+      "scanners": ["php", "python", "shell"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {},
   "max_scan_bytes": 8388608
@@ -94,8 +95,8 @@ Example config (`config.example.json`):
 - `inspect_new_file_contents`: `false` = no content reads for new/moved-in files; `true` = read and scan each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
 - `watch_modifications`: `true` = watch close-after-write changes to existing files; matched filenames emit `file_modified`.
 - `inspect_modified_file_contents`: requires `watch_modifications: true`; when `true`, modified existing files are read and scanned once on close-write (up to `max_scan_bytes`).
-- `scanners` is optional; default is `["php"]`.
-- `webhook_url` is optional; without it events go only to the JSONL log.
+- `scanners` is optional; default is `["php", "python", "shell"]`.
+- `webhook_enabled` (default `true`) can disable webhook delivery; `webhook_url` is optional; without a URL or with webhooks disabled, events go only to the JSONL log.
 - `webhook_headers` is optional custom header map for the webhook POST.
 - `log_file` is appended as JSON Lines (one event per line).
 - `recursive` defaults to `true`.
@@ -119,7 +120,7 @@ Events are written to `log_file` and posted to `webhook_url` as JSON:
 Event types:
 - `filename_match` — created/moved-in filename matched an extension or exact name.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched an extension or exact name.
-- `content_match` — content scanner found PHP/polyglot/dangerous-token evidence in a new, moved-in, or modified file.
+- `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence in a new, moved-in, or modified file. `magic` is `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
 
 ## Systemd example (optional)
 
@@ -158,6 +159,9 @@ src/watcher.rs       inotify watcher event loop
 src/scanner/mod.rs   Scanner trait + registry
 src/scanner/magic.rs magic-byte sniffing
 src/scanner/php.rs   built-in PHP/polyglot scanner
+src/scanner/python.rs built-in Python/polyglot scanner
+src/scanner/shell.rs built-in shell/polyglot scanner
+src/scanner/util.rs  shared scanner helpers
 scripts/release.sh   build + test + source/binary tarball packaging
 docs/USAGE.md        running the binary, per-distro requirements, config, operations
 docs/CONFIGURATION.md annotated config reference

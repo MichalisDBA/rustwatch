@@ -1,5 +1,7 @@
 //! Minimal magic-byte file type sniffing (no external libmagic).
 
+use super::php;
+
 // Sniff common image and file signatures from the first bytes.
 pub fn sniff(data: &[u8]) -> &'static str {
     // JPEG SOI marker followed by a marker prefix.
@@ -40,8 +42,38 @@ pub fn sniff(data: &[u8]) -> &'static str {
     if data.starts_with(&[b'P', b'K', 0x03, 0x04]) {
         return "zip";
     }
+    // Report PHP when direct PHP markers are present in an otherwise unknown file.
+    if php::has_php_evidence(data) {
+        return "php";
+    }
+    // Report printable text files separately from unknown binary data.
+    if is_probably_text(data) {
+        return "text";
+    }
     // Fallback when no known signature matches.
     "unknown"
+}
+
+// Return true when bytes look like printable text rather than binary.
+fn is_probably_text(data: &[u8]) -> bool {
+    // Empty files count as text; inspect a bounded prefix to stay fast.
+    if data.is_empty() {
+        return true;
+    }
+    let sample = &data[..data.len().min(8192)];
+    let mut text_bytes = 0usize;
+    for &byte in sample {
+        // NUL bytes are a strong binary indicator.
+        if byte == 0 {
+            return false;
+        }
+        // Count printable ASCII/UTF-8 bytes and common whitespace.
+        if matches!(byte, b'\t' | b'\n' | b'\r') || (byte >= 0x20 && byte != 0x7f) {
+            text_bytes += 1;
+        }
+    }
+    // Require at least 85% text-like bytes.
+    text_bytes * 100 >= sample.len() * 85
 }
 
 // Return true for raster image types relevant to polyglot checks.
@@ -69,12 +101,15 @@ mod tests {
     }
 
     #[test]
-    fn classifies_non_images_and_unknown() {
-        // Other formats and random bytes are not images.
+    fn classifies_non_images_text_php_and_unknown() {
+        // Other formats, text, PHP, and random binary are distinguishable.
         assert_eq!(sniff(b"%PDF-1.7"), "pdf");
         assert_eq!(sniff(b"\x7fELF"), "elf");
         assert_eq!(sniff(b"PK\x03\x04"), "zip");
-        assert_eq!(sniff(b"hello world"), "unknown");
+        assert_eq!(sniff(b"hello world\nplain text"), "text");
+        assert_eq!(sniff(b"<?php echo 1;"), "php");
+        assert_eq!(sniff(b"<?= $_GET['x'] ?>"), "php");
+        assert_eq!(sniff(&[0x00, 0x01, 0xff, 0x88, 0x10]), "unknown");
         assert!(is_image("jpeg"));
         assert!(!is_image("pdf"));
     }

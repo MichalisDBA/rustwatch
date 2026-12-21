@@ -57,7 +57,7 @@ fn run() -> Result<(), String> {
 
     // Open the JSONL log and start the optional webhook worker.
     let logger = Logger::new(&config.log_file)?;
-    let alerts = AlertSender::new(config.webhook_url.clone(), config.webhook_headers.clone())?;
+    let alerts = AlertSender::new(config.active_webhook_url(), config.webhook_headers.clone())?;
     let mut watcher = Watcher::new(config, logger, alerts)?;
 
     // Run until killed or stopped by a signal/error.

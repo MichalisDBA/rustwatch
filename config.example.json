@@ -3,15 +3,16 @@
     {
       "path": "/path/to/directory",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php"]
+      "scanners": ["php", "python", "shell"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {},
   "max_scan_bytes": 8388608

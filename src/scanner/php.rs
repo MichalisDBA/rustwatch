@@ -1,7 +1,7 @@
 //! Built-in PHP and image-polyglot scanner.
 
-use super::magic;
-use super::{FileContext, Finding, Scanner};
+use super::util;
+use super::{magic, FileContext, Finding, Scanner};
 
 // Dangerous tokens searched only when PHP content is present.
 const DANGEROUS_TOKENS: &[&str] = &[
@@ -9,7 +9,15 @@ const DANGEROUS_TOKENS: &[&str] = &[
     "assert",
     "base64_decode",
     "gzinflate",
+    "gzuncompress",
+    "gzdecode",
+    "gzdeflate",
     "str_rot13",
+    "strrev",
+    "hex2bin",
+    "convert_uu_decode",
+    "urldecode",
+    "rawurldecode",
     "shell_exec",
     "system",
     "passthru",
@@ -17,8 +25,15 @@ const DANGEROUS_TOKENS: &[&str] = &[
     "popen",
     "pcntl_exec",
     "create_function",
+    "preg_replace",
+    "call_user_func",
+    "call_user_func_array",
+    "array_map",
+    "extract",
+    "parse_str",
     "move_uploaded_file",
     "file_put_contents",
+    "file_get_contents",
     "curl_exec",
     "fsockopen",
     "$_get",
@@ -27,6 +42,30 @@ const DANGEROUS_TOKENS: &[&str] = &[
     "$_cookie",
     "$_files",
     "$_server",
+];
+
+// Decode/decompress primitives commonly used in obfuscated PHP.
+const OBFUSCATION_DECODE: &[&[u8]] = &[
+    b"base64_decode",
+    b"gzinflate",
+    b"gzuncompress",
+    b"gzdecode",
+    b"gzdeflate",
+    b"str_rot13",
+    b"strrev",
+    b"hex2bin",
+    b"convert_uu_decode",
+    b"urldecode",
+    b"rawurldecode",
+];
+
+// Dynamic execution primitives commonly paired with decoding chains.
+const OBFUSCATION_EXEC: &[&[u8]] = &[
+    b"eval",
+    b"assert",
+    b"create_function",
+    b"preg_replace",
+    b"call_user_func",
 ];
 
 // PHP scanner implementation.
@@ -67,19 +106,46 @@ impl Scanner for PhpScanner {
             findings.push(finding("image_polyglot"));
         }
 
-        // Scan dangerous tokens only when PHP markers were actually found.
+        // Scan dangerous tokens and obfuscation only when PHP markers were found.
         if has_php_tag || has_short_echo || has_phar {
             // Lowercase once for case-insensitive token matching.
             let lower = data.to_ascii_lowercase();
             for token in DANGEROUS_TOKENS {
-                if lower.windows(token.len()).any(|w| w == token.as_bytes()) {
+                if util::contains(&lower, token.as_bytes()) {
                     findings.push(finding(&format!("dangerous_php_token:{token}")));
                 }
+            }
+            // Detect common obfuscation chains without executing payloads.
+            let decode_count = OBFUSCATION_DECODE
+                .iter()
+                .filter(|pattern| util::contains(&lower, pattern))
+                .count();
+            let has_exec = OBFUSCATION_EXEC
+                .iter()
+                .any(|pattern| util::contains(&lower, pattern));
+            let hex_escapes = util::hex_escape_count(data);
+            let chr_chain = util::count_occurrences(&lower, b"chr(", 8) >= 4;
+            let long_b64 = util::longest_base64_run(data) >= 64;
+            let obfuscated = (decode_count >= 1 && has_exec)
+                || (decode_count >= 2 && (long_b64 || hex_escapes >= 4 || chr_chain))
+                || (long_b64 && has_exec)
+                || (hex_escapes >= 4 && has_exec)
+                || (chr_chain && has_exec);
+            if obfuscated {
+                findings.push(finding("php_obfuscated"));
             }
         }
 
         findings
     }
+}
+
+// Return true when data contains direct PHP code markers (used by magic sniffing).
+pub(crate) fn has_php_evidence(data: &[u8]) -> bool {
+    // Any standard open tag, plausible short echo, or PHAR stub counts.
+    has_php_open_tag(data)
+        || has_plausible_short_echo(data)
+        || contains_ignore_ascii_case(data, b"__halt_compiler")
 }
 
 // Build a PHP scanner finding with the scanner name filled in.
@@ -314,6 +380,31 @@ mod tests {
         assert!(codes
             .iter()
             .any(|c| c.contains("dangerous_php_token:base64_decode")));
+    }
+
+    #[test]
+    fn flags_obfuscated_php_chains() {
+        // Nested rot13/inflate/base64 eval chain is flagged as obfuscated PHP.
+        let codes = scan(b"<?php eval(str_rot13(gzinflate(str_rot13(base64_decode($x))))); ?>");
+        assert!(codes.contains(&"php_obfuscated".to_string()));
+        assert!(codes
+            .iter()
+            .any(|c| c.contains("dangerous_php_token:base64_decode")));
+        assert!(codes
+            .iter()
+            .any(|c| c.contains("dangerous_php_token:gzinflate")));
+        // Long base64 string with eval is also obfuscation evidence.
+        let b64 = format!("<?php eval(base64_decode('{}')); ?>", "A".repeat(80));
+        let b64_codes = scan(b64.as_bytes());
+        assert!(b64_codes.contains(&"php_obfuscated".to_string()));
+    }
+
+    #[test]
+    fn has_php_evidence_recognizes_tags() {
+        // Shared helper used by magic sniffing recognizes standard markers.
+        assert!(has_php_evidence(b"<?php echo 1;"));
+        assert!(has_php_evidence(b"<?= $_GET['x'] ?>"));
+        assert!(!has_php_evidence(b"plain text"));
     }
 
     #[test]

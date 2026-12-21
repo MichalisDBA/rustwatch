@@ -13,7 +13,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **Generic watcher**: never hardcode server paths, domains, site names, or deployment locations in source or defaults. All watched paths and settings come from the JSON config.
 - **Single binary + single JSON config**.
 - **Linux inotify** via the `inotify` crate (no Tokio, no polling loop, no full-directory rescans).
-- **Webhook-only alerting**: generic HTTP(S) JSON POST via `webhook_url`. No Telegram/Slack/email/provider-specific integrations.
+- **Webhook-only alerting**: generic HTTP(S) JSON POST via `webhook_url`; `webhook_enabled` (default `true`) can disable delivery while keeping the URL configured. No Telegram/Slack/email/provider-specific integrations.
 - **JSONL event log** alongside webhook alerts.
 - **No external tools**: no YARA, no ClamAV, no libmagic, no shell scripts, no dynamic plugin loading.
 - **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS). Do not add unnecessary crates.
@@ -26,17 +26,17 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   - `inspect_modified_file_contents: false` → modification events do not read file contents.
   - `inspect_modified_file_contents: true` → requires `watch_modifications: true`; modified files are scanned once on close-write (up to `max_scan_bytes`).
 - **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE` to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
-- **Built-in `php` scanner** for v1:
-  - `<?php` followed by whitespace/EOF,
-  - plausible `<?=` short echo code (reject random binary `<?=` noise),
-  - PHAR/`__HALT_COMPILER` stub,
-  - PHP embedded in images (polyglot signal: image magic + PHP evidence),
-  - dangerous PHP tokens inside/near PHP content.
-- **No short-tag `<?` scanning in v1** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v1. Log + webhook only.
+- **Built-in scanners**: `php`, `python`, and `shell` (default list when `scanners` is empty: `["php", "python", "shell"]`). All scan content regardless of file extension.
+  - `php`: `<?php` followed by whitespace/EOF, plausible `<?=` short echo code (reject random binary `<?=` noise), PHAR/`__HALT_COMPILER` stub, PHP embedded in images (image magic + PHP evidence), dangerous PHP tokens/obfuscation chains (base64/gzinflate/rot13/hex/eval etc.).
+  - `python`: Python shebangs, import/def/class/control syntax, Python-specific dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `pickle.loads`, `__import__`, etc.), and obfuscation chains (`base64.b64decode`/`bytes.fromhex`/`codecs.decode`/`marshal`/`chr(`/hex escapes combined with `eval`/`exec`/`compile`), plus image-polyglot evidence.
+  - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
+  - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
+- **Magic sniffing**: known image/file signatures; fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
+- **No short-tag `<?` scanning in v0.4.0** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.4.0. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, or invalid webhook URL.
 
-## Config schema (v1)
+## Config schema (v0.4.0)
 
 ```json
 {
@@ -44,15 +44,16 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
     {
       "path": "/path/to/directory",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php"]
+      "scanners": ["php", "python", "shell"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {},
   "max_scan_bytes": 8388608
@@ -62,9 +63,10 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `recursive` defaults to `true`.
 - `match_extensions` are matched case-insensitively; a leading dot is ignored.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php"]`.
+- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation.
+- `webhook_enabled` defaults to `true`; set `false` to disable webhook delivery even if `webhook_url` is set (log-only).
 - `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
-- `webhook_url` and `webhook_headers` are optional; without a URL, alerts go to the JSONL log only.
+- `webhook_url` and `webhook_headers` are optional; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only.
 - Extensions/names trigger immediate `filename_match` alerts on create/move-in; `watch_modifications` emits `file_modified` on close-after-write of existing files; content scanning runs after `IN_CLOSE_WRITE` for created/modified files and immediately for files moved into a watched directory.
 
 ## Event flow
@@ -73,7 +75,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 2. On file create/move-in: check filename via `PathMatcher`; emit `filename_match` event if matched.
 3. If the rule has `inspect_new_file_contents: true`: scan the new/moved-in file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
 4. On `CLOSE_WRITE` of an existing file when `watch_modifications: true`: emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, scan content once.
-5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type.
+5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type (`php` for PHP, image types for polyglot images, `text` for plain Python/shell scripts).
 6. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.
 7. Ordinary image uploads with no filename match and no scanner findings produce no log line and no webhook.
 
@@ -109,8 +111,11 @@ src/logger.rs        JSONL log writer
 src/webhook.rs       background webhook worker
 src/watcher.rs       inotify watcher loop
 src/scanner/mod.rs   Scanner trait, registry, context, findings
-src/scanner/magic.rs magic-byte sniffing
+src/scanner/magic.rs magic-byte sniffing + text/php fallback
 src/scanner/php.rs   built-in PHP/polyglot scanner
+src/scanner/python.rs built-in Python/polyglot scanner
+src/scanner/shell.rs built-in shell/polyglot scanner
+src/scanner/util.rs  shared byte-scan helpers
 docs/USAGE.md        runtime requirements, per-distro notes, usage and ops guide
 docs/CONFIGURATION.md annotated config reference for all options
 scripts/release.sh   release build and source+binary tarball packaging

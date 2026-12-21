@@ -2,6 +2,9 @@
 
 pub mod magic;
 pub mod php;
+pub mod python;
+pub mod shell;
+pub mod util;
 
 use std::path::PathBuf;
 
@@ -35,12 +38,14 @@ pub trait Scanner: Send + Sync {
     fn scan(&self, ctx: &FileContext, data: &[u8]) -> Vec<Finding>;
 }
 
-// Built-in PHP scanner singleton.
+// Built-in scanner singletons.
 static PHP_SCANNER: php::PhpScanner = php::PhpScanner;
+static PYTHON_SCANNER: python::PythonScanner = python::PythonScanner;
+static SHELL_SCANNER: shell::ShellScanner = shell::ShellScanner;
 // Registry of all compiled scanners.
-static REGISTRY: [&'static dyn Scanner; 1] = [&PHP_SCANNER];
+static REGISTRY: [&'static dyn Scanner; 3] = [&PHP_SCANNER, &PYTHON_SCANNER, &SHELL_SCANNER];
 // Default scanner list when content inspection is enabled without explicit names.
-pub const DEFAULT_SCANNERS: &[&str] = &["php"];
+pub const DEFAULT_SCANNERS: &[&str] = &["php", "python", "shell"];
 
 // Return all registered scanner names.
 pub fn list_scanners() -> Vec<&'static str> {
@@ -50,6 +55,14 @@ pub fn list_scanners() -> Vec<&'static str> {
 // Return whether a scanner name is registered.
 pub fn is_known(name: &str) -> bool {
     REGISTRY.iter().any(|scanner| scanner.name() == name)
+}
+
+// Return default scanner names as owned strings.
+pub fn default_scanner_names() -> Vec<String> {
+    DEFAULT_SCANNERS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 // Resolve configured names (or defaults) to registered scanners.
@@ -101,13 +114,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_lists_and_resolves_php() {
-        // Built-in registry exposes php and resolves defaults.
-        assert_eq!(list_scanners(), vec!["php"]);
+    fn registry_lists_and_resolves_scanners() {
+        // Built-in registry exposes php, python, and shell and resolves defaults.
+        assert_eq!(list_scanners(), vec!["php", "python", "shell"]);
         assert!(is_known("php"));
+        assert!(is_known("python"));
+        assert!(is_known("shell"));
         assert!(!is_known("missing"));
+        assert_eq!(default_scanner_names(), vec!["php", "python", "shell"]);
         let resolved = resolve(&[]).expect("default resolve");
-        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved.len(), 3);
         assert_eq!(resolved[0].name(), "php");
         assert!(resolve(&["missing".to_string()]).is_err());
     }

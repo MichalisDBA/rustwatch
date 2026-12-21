@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.3.0
+tar -xzf rustwatch-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.0
 ./rustwatch --version
-# rustwatch 0.3.0
+# rustwatch 0.4.0
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.3.0-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.4.0-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.3.0
+tar -xzf rustwatch-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.0
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.3.0
+cd rustwatch-v0.4.0
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -168,12 +168,12 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
     {
       "path": "/var/www/example/uploads",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php"]
+      "scanners": ["php", "python", "shell"]
     },
     {
       "path": "/var/www/example/assets",
@@ -186,6 +186,7 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {
     "Authorization": "Bearer replace-with-token"
@@ -216,9 +217,10 @@ For a line-by-line annotated example, see [`CONFIGURATION.md`](CONFIGURATION.md)
 | `watch[].inspect_new_file_contents` | No | `false` | When `true`, content-scan each newly created/moved-in file regardless of extension |
 | `watch[].watch_modifications` | No | `false` | When `true`, emit `file_modified` for close-after-write changes to existing files with matched filenames |
 | `watch[].inspect_modified_file_contents` | No | `false` | When `true`, content-scan modified existing files once on close-write; requires `watch_modifications: true` |
-| `watch[].scanners` | No | `["php"]` when scanning enabled | Content scanner names; unknown names fail config validation |
+| `watch[].scanners` | No | `["php", "python", "shell"]` when scanning enabled | Content scanner names (`php`, `python`, `shell`); unknown names fail config validation |
 | `log_file` | Yes | — | JSONL log path (appended); parent directory is created if missing |
-| `webhook_url` | No | — | HTTP(S) endpoint for JSON POST alerts; without it events are log-only |
+| `webhook_enabled` | No | `true` | Enable/disable webhook delivery; `false` keeps logging active but sends no webhook |
+| `webhook_url` | No | — | HTTP(S) endpoint for JSON POST alerts; without it or with `webhook_enabled: false`, events are log-only |
 | `webhook_headers` | No | `{}` | Optional custom headers for webhook POST requests |
 | `max_scan_bytes` | No | `8388608` (8 MB) | Maximum size of a created, moved-in, or modified file eligible for content scanning |
 
@@ -234,14 +236,13 @@ Unknown JSON fields are rejected to catch typos.
 - **Normal uploads**: a new file with no filename match and no scanner findings produces no log line and no webhook.
 - **No existing-file scan at startup**; only new/moved-in files and, when enabled, files modified after startup are inspected.
 - **No quarantine/delete**: log and webhook only.
-- **PHP scanner detects**:
-  - `<?php` followed by whitespace or EOF,
-  - plausible `<?=` short echo code (filters random binary false positives),
-  - PHAR/`__HALT_COMPILER` stubs,
-  - PHP embedded inside recognized images (image magic + PHP evidence → `image_polyglot`),
-  - dangerous PHP tokens when PHP content is present (`eval`, `base64_decode`, `shell_exec`, `system`, `$_POST`, `$_GET`, etc.).
-- Short open tag `<?` is not detected in v1 (`short_open_tag` is off by default in modern PHP; `<?=` is detected).
-- Obfuscated/encoded payloads without a literal PHP tag are not guaranteed to be detected.
+- **Built-in content scanners** (selected by `scanners`; default `["php", "python", "shell"]`):
+  - **PHP (`php`)**: `<?php` + whitespace/EOF, plausible `<?=` code, PHAR/`__HALT_COMPILER` stub, PHP inside images (`php:image_polyglot`), dangerous PHP functions/request variables, decode/compression + exec obfuscation chains (`php:php_obfuscated`).
+  - **Python (`python`)**: Python shebangs, import/def/class/control syntax, dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `base64.b64decode`, `pickle.loads`, `__import__`, etc.), base64/hex/marshal/chr/eval/exec obfuscation chains (`python:python_obfuscated`), Python embedded in images (`python:image_polyglot`).
+  - **Shell (`shell`)**: shell shebangs, shell control syntax, reverse/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), `$IFS`/`printf` hex/`eval` obfuscation (`shell:shell_obfuscated`), shell embedded in images (`shell:image_polyglot`).
+  - All are static byte heuristics — payloads are never executed or decoded; no external tools/rules; bounded by `max_scan_bytes`.
+- Short open tag `<?` is not detected (modern PHP has `short_open_tag` off; `<?=` is detected).
+- Highly obfuscated/encrypted payloads without recognizable tags, syntax, or decode/exec chains may evade heuristics; use defense-in-depth (Nginx no-PHP, permissions, logs).
 
 ### Multiple watches
 
@@ -342,11 +343,12 @@ Event fields:
 | `reasons` | Matched filename rule or scanner finding labels |
 | `size` | File size in bytes when available |
 | `sha256` | SHA-256 of scanned content (content matches only) |
-| `magic` | Sniffed file type (content matches only) |
+| `magic` | Sniffed file type: known signature (`jpeg`, `png`, `gif`, `webp`, `bmp`, `tiff`, `heic`, `pdf`, `elf`, `zip`), `php` when PHP markers are present, `text` for printable text, else `unknown` (content matches only) |
 
 Webhook delivery:
 - One background worker thread; a slow/failing webhook does not block file watching.
 - Sends `POST` with `Content-Type: application/json` and any configured `webhook_headers`.
+- Disabled cleanly when `webhook_enabled: false`; logs still record every event.
 - 5-second timeout; transport/HTTP errors are printed to stderr; no automatic retry queue (the event remains in the JSONL log).
 - Errors never print the full webhook URL.
 
@@ -381,7 +383,8 @@ Common checks:
 - **Overflow warnings**: a burst of events exceeded the kernel queue; increase `max_queued_events` or reduce watched churn. The warning is written to stderr/journald.
 - **Webhook not arriving**: check DNS/HTTPS connectivity from the host, `webhook_url` format (`http://` or `https://`), and journal logs for `rustwatch: webhook ...` errors. Check the JSONL log to confirm the event was detected.
 - **Large files not scanned**: files over `max_scan_bytes` are skipped with a stderr warning; filename alerts still work.
-- **PHP hidden in an image not detected**: confirm the relevant content-scan option is enabled on that rule (`inspect_new_file_contents` for new/moved-in files, `inspect_modified_file_contents` + `watch_modifications` for edits) and that the payload contains a detectable PHP tag (`<?php`/`<?=`) within the file. Inspection is content-based and does not rely on the file extension.
+- **Hidden code in an image not detected**: confirm the relevant content-scan option is enabled on that rule (`inspect_new_file_contents` for new/moved-in files, `inspect_modified_file_contents` + `watch_modifications` for edits) and that `scanners` includes `php`, `python`, or `shell` as needed. Inspection is content-based and does not rely on the file extension.
+- **`magic` values**: `php` means PHP markers found; `text` means printable text (e.g., plain Python/shell scripts); an image type means image magic header; `unknown` means binary without a recognized signature.
 - **Changes to existing `.php` files not logged**: confirm `watch_modifications: true`; for content findings also enable `inspect_modified_file_contents: true`.
 
 ## 8. Extending scanners
