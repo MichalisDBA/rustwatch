@@ -1,0 +1,16 @@
+{
+  "watch": [
+    {
+      "path": "/path/to/directory",
+      "recursive": true,
+      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_names": [".user.ini", ".htaccess"],
+      "scan_new_files": true,
+      "scanners": ["php"]
+    }
+  ],
+  "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_url": "https://example.com/webhook",
+  "webhook_headers": {},
+  "max_scan_bytes": 8388608
+}

@@ -1,0 +1,180 @@
+//! End-to-end watcher test using a temporary directory and JSONL log.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Create a unique temp directory for one test.
+fn temp_dir(label: &str) -> PathBuf {
+    // Use pid + nanos to avoid collisions between parallel test runs.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rustwatch-it-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+// Wait for a condition or fail after a short timeout.
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    // Poll at 25ms intervals for up to timeout.
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    condition()
+}
+
+// Kill child process and wait so resources are released.
+fn stop_child(mut child: Child) {
+    // Ignore errors if the child already exited.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// Path string helper for assertions.
+fn pstr(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
+
+#[test]
+fn watches_creates_renames_and_polyglot_images() {
+    // Prepare watched directory, log path, and unique config.
+    let root = temp_dir("root");
+    let watched = root.join("watched");
+    fs::create_dir_all(&watched).expect("watched dir");
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{
+            "path": "{}",
+            "recursive": true,
+            "match_extensions": ["php"],
+            "match_names": [".user.ini"],
+            "scan_new_files": true,
+            "scanners": ["php"]
+          }}],
+          "log_file": "{}",
+          "max_scan_bytes": 1048576
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("write config");
+
+    // Spawn the compiled binary from Cargo's integration test env var.
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rustwatch");
+
+    // Give the child time to register inotify watches.
+    let ready = wait_until(Duration::from_secs(2), || log_path.exists());
+    assert!(ready, "log file should be created at startup");
+    thread::sleep(Duration::from_millis(300));
+
+    // Create a PHP filename with standard open tag.
+    let php_file = watched.join("shell.php");
+    fs::write(&php_file, b"<?php echo 1;").expect("write php");
+
+    // Create a disguised PHP polyglot image (no PHP extension).
+    let polyglot = watched.join("photo.jpg");
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpeg.extend_from_slice(b"<?php system($_GET['c']); ?>");
+    fs::write(&polyglot, jpeg).expect("write polyglot");
+
+    // Create a benign image; it must not produce an event.
+    let benign = watched.join("normal.jpg");
+    fs::write(&benign, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x11]).expect("write benign");
+
+    // Create a non-PHP file then rename it to .php (move-in detection).
+    let tmp = watched.join("draft.txt");
+    let renamed = watched.join("renamed.php");
+    fs::write(&tmp, b"plain text").expect("write tmp");
+    fs::rename(&tmp, &renamed).expect("rename to php");
+
+    // Wait for the four expected events: shell filename/content, polyglot content, rename filename.
+    let expected = 4;
+    let got_events = wait_until(Duration::from_secs(4), || {
+        fs::read_to_string(&log_path)
+            .map(|text| text.lines().count() >= expected)
+            .unwrap_or(false)
+    });
+    thread::sleep(Duration::from_millis(150));
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    stop_child(child);
+
+    // Parse every logged event and assert expected paths/reasons.
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid json line"))
+        .collect();
+    assert!(
+        got_events,
+        "expected at least {expected} events, got {}",
+        events.len()
+    );
+    assert_eq!(events.len(), expected, "unexpected extra events logged");
+
+    // shell.php produces filename_match + content_match.
+    assert!(events.iter().any(|e| {
+        e["event"] == "filename_match"
+            && e["path"] == pstr(&php_file)
+            && e["reasons"][0] == "extension:php"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "content_match"
+            && e["path"] == pstr(&php_file)
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:php_open_tag")
+    }));
+
+    // photo.jpg produces content_match with polyglot + PHP + dangerous token.
+    assert!(events.iter().any(|e| {
+        e["event"] == "content_match"
+            && e["path"] == pstr(&polyglot)
+            && e["magic"] == "jpeg"
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:image_polyglot")
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:php_open_tag")
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:dangerous_php_token:system")
+    }));
+
+    // Renamed file triggers the php filename match.
+    assert!(events
+        .iter()
+        .any(|e| { e["event"] == "filename_match" && e["path"] == pstr(&renamed) }));
+
+    // Benign image is never logged.
+    assert!(!events.iter().any(|e| e["path"] == pstr(&benign)));
+
+    // Cleanup temp workspace.
+    fs::remove_dir_all(root).ok();
+}

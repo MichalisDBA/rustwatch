@@ -1,0 +1,81 @@
+//! Minimal magic-byte file type sniffing (no external libmagic).
+
+// Sniff common image and file signatures from the first bytes.
+pub fn sniff(data: &[u8]) -> &'static str {
+    // JPEG SOI marker followed by a marker prefix.
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "jpeg";
+    }
+    // PNG signature.
+    if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "png";
+    }
+    // GIF87a or GIF89a header.
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return "gif";
+    }
+    // RIFF container with WEBP form type.
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return "webp";
+    }
+    // BMP header.
+    if data.starts_with(b"BM") {
+        return "bmp";
+    }
+    // TIFF little- or big-endian header.
+    if data.starts_with(&[b'I', b'I', 0x2A, 0x00]) || data.starts_with(&[b'M', b'M', 0x00, 0x2A]) {
+        return "tiff";
+    }
+    // ISO Base Media `ftyp` box used by HEIC/HEIF.
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        return "heic";
+    }
+    // Document and executable signatures for context only.
+    if data.starts_with(b"%PDF") {
+        return "pdf";
+    }
+    if data.starts_with(&[0x7F, b'E', b'L', b'F']) {
+        return "elf";
+    }
+    if data.starts_with(&[b'P', b'K', 0x03, 0x04]) {
+        return "zip";
+    }
+    // Fallback when no known signature matches.
+    "unknown"
+}
+
+// Return true for raster image types relevant to polyglot checks.
+pub fn is_image(kind: &str) -> bool {
+    matches!(
+        kind,
+        "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" | "heic"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniffs_common_image_types() {
+        // Recognizes each supported image header.
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpeg");
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\nrest"), "png");
+        assert_eq!(sniff(b"GIF89a"), "gif");
+        assert_eq!(sniff(b"RIFF1234WEBPxxxx"), "webp");
+        assert_eq!(sniff(b"BM1234"), "bmp");
+        assert_eq!(sniff(b"II*\0"), "tiff");
+        assert_eq!(sniff(b"\0\0\0\x18ftypheic"), "heic");
+    }
+
+    #[test]
+    fn classifies_non_images_and_unknown() {
+        // Other formats and random bytes are not images.
+        assert_eq!(sniff(b"%PDF-1.7"), "pdf");
+        assert_eq!(sniff(b"\x7fELF"), "elf");
+        assert_eq!(sniff(b"PK\x03\x04"), "zip");
+        assert_eq!(sniff(b"hello world"), "unknown");
+        assert!(is_image("jpeg"));
+        assert!(!is_image("pdf"));
+    }
+}

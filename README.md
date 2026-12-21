@@ -1,0 +1,156 @@
+# rustwatch
+
+Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created files for embedded PHP/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
+
+**Current version:** `0.1.0`
+
+- One binary: `rustwatch`
+- One JSON config file
+- No hardcoded paths
+- No external tools (no YARA, ClamAV, libmagic, scripts)
+- Webhook-only alerting
+- Extensible content-scanner trait
+
+## Requirements
+
+- Linux (inotify)
+- Network access to crates.io for the first build
+- Rust toolchain (stable) — install from scratch:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --profile minimal --default-toolchain stable
+source "$HOME/.cargo/env"
+rustc --version
+cargo --version
+```
+
+## Compile from scratch
+
+```bash
+# 1. Clone/enter the repository
+cd rustwatch
+
+# 2. Run unit tests, formatting, and lint checks
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# 3. Build the optimized release binary
+cargo build --release
+
+# 4. Verify the binary and version
+./target/release/rustwatch --version
+# rustwatch 0.1.0
+
+# 5. Optional: build the release artifacts (binary + source tarball)
+./scripts/release.sh
+# Creates:
+#   dist/rustwatch-v0.1.0-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.1.0-x86_64-unknown-linux-gnu.sha256
+```
+
+Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
+
+On a completely fresh machine with no Rust installed, the `rustup` commands above are the only prerequisites. No system libraries are required beyond a C compiler/linker for the bundled Rust TLS dependency build (`gcc`, `make`, `perl` are typically already present on Linux).
+
+## Usage
+
+```bash
+./rustwatch --config /path/to/config.json
+./rustwatch --config /path/to/config.json --check-config
+./rustwatch --list-scanners
+./rustwatch --version
+```
+
+Example config (`config.example.json`):
+
+```json
+{
+  "watch": [
+    {
+      "path": "/path/to/directory",
+      "recursive": true,
+      "match_extensions": ["php", "phtml", "phar", "inc"],
+      "match_names": [".user.ini", ".htaccess"],
+      "scan_new_files": true,
+      "scanners": ["php"]
+    }
+  ],
+  "log_file": "/var/log/rustwatch/events.jsonl",
+  "webhook_url": "https://example.com/webhook",
+  "webhook_headers": {},
+  "max_scan_bytes": 8388608
+}
+```
+
+- `match_extensions` / `match_names` trigger immediate alerts on file create or move-in.
+- `scan_new_files: false` means filename checks only.
+- `scan_new_files: true` scans each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
+- `scanners` is optional; default is `["php"]`.
+- `webhook_url` is optional; without it events go only to the JSONL log.
+- `webhook_headers` is optional custom header map for the webhook POST.
+- `log_file` is appended as JSON Lines (one event per line).
+- `recursive` defaults to `true`.
+
+## Event output
+
+Events are written to `log_file` and posted to `webhook_url` as JSON:
+
+```json
+{
+  "time": "2026-12-21T18:30:00Z",
+  "event": "content_match",
+  "path": "/path/to/directory/uploads/x.jpg",
+  "reasons": ["php:php_open_tag", "php:image_polyglot", "php:dangerous_php_token:system"],
+  "size": 1234,
+  "sha256": "...",
+  "magic": "jpeg"
+}
+```
+
+Event types:
+- `filename_match` — created/moved-in filename matched an extension or exact name.
+- `content_match` — content scanner found PHP/polyglot/dangerous-token evidence in a newly created/moved-in file.
+
+## Systemd example (optional)
+
+```ini
+[Unit]
+Description=rustwatch generic file watcher
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/rustwatch --config /etc/rustwatch.json
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/log/rustwatch
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Run as root or a user with read access to watched paths. Adjust `ReadWritePaths` for your log directory; config and log permissions should be restricted.
+
+## Repository layout
+
+```text
+AGENTS.md            project baseline and coding rules
+Cargo.toml           package metadata and minimal dependencies
+src/main.rs          CLI entry point
+src/config.rs        JSON config + validation
+src/matcher.rs       filename/extension matcher
+src/event.rs         event schema + UTC timestamp
+src/logger.rs        JSONL log writer
+src/webhook.rs       background webhook worker
+src/watcher.rs       inotify watcher event loop
+src/scanner/mod.rs   Scanner trait + registry
+src/scanner/magic.rs magic-byte sniffing
+src/scanner/php.rs   built-in PHP/polyglot scanner
+scripts/release.sh   build + test + source/binary tarball packaging
+tests/               watcher and webhook integration tests
+```
