@@ -30,12 +30,25 @@ Unknown fields are rejected so typos are caught immediately.
       // Case-insensitive exact filenames to alert on.
       "match_names": [".user.ini", ".htaccess"],
 
-      // false = filename/extension checks only (no file contents read).
-      // true  = also read each newly created/moved-in file once and scan
-      //         its contents for hidden PHP/polyglot payloads.
+      // Content scanning for NEW and MOVED-IN files.
+      // false = no content reads for new/moved files.
+      // true  = read each newly created/moved-in file once (up to max_scan_bytes)
+      //         regardless of extension and run the configured scanners.
       "inspect_new_file_contents": true,
 
-      // Content scanners to run when inspect_new_file_contents is true.
+      // Watch in-place modifications to existing files (close-after-write events).
+      // false = modifications to existing files are ignored.
+      // true  = modifications emit file_modified for matched filenames, and
+      //         content scanning runs only if inspect_modified_file_contents is true.
+      "watch_modifications": true,
+
+      // Content scanning for MODIFIED existing files.
+      // Requires watch_modifications: true (validated at startup).
+      // false = no content reads on modification (filename alerts still work).
+      // true  = read each modified file once (up to max_scan_bytes) and scan.
+      "inspect_modified_file_contents": true,
+
+      // Content scanners to run when content inspection is enabled.
       // Optional; defaults to ["php"] when omitted or empty.
       "scanners": ["php"]
     }
@@ -57,22 +70,50 @@ Unknown fields are rejected so typos are caught immediately.
 }
 ```
 
-## `inspect_new_file_contents` in plain English
+## How the three behavior options work
 
-`inspect_new_file_contents` answers one question for each watched directory:
+### `inspect_new_file_contents`
 
-> **When a new file appears here, should I inspect its contents for hidden PHP, or only check its filename?**
+Controls **content inspection of newly created or moved-in files**:
+
+> When a new file appears here, should I inspect its contents for hidden PHP, or only check its filename?
 
 | Value | Behavior |
 |---|---|
-| `false` (default) | Only filename/extension checks. `shell.php`, `x.php.jpg`, `.user.ini` trigger alerts. A normal-named image such as `photo.jpg` containing hidden `<?php … ?>` is **not** detected because its contents are never read. |
-| `true` | On every newly created or moved-in file, after it finishes writing (or immediately on move-in), read the file once (up to `max_scan_bytes`) regardless of extension, compute SHA-256, and run the configured scanners. Hidden PHP inside `photo.jpg` is detected as `php:image_polyglot`. Normal images without findings produce no log line or webhook. |
+| `false` (default) | Filename/extension alerts only for new/moved-in files. `shell.php`, `x.php.jpg`, `.user.ini` trigger `filename_match`, but `photo.jpg` containing hidden `<?php … ?>` is **not** inspected. |
+| `true` | On every newly created or moved-in file, read it once (up to `max_scan_bytes`) regardless of extension, compute SHA-256, sniff magic type, and run configured scanners. Hidden PHP in `photo.jpg` is detected as `php:image_polyglot`. Normal images without findings produce no event. |
 
-Notes:
-- Applies only to **new files created/moved in after startup**; it is not a startup scan or periodic scan of existing files.
-- `max_scan_bytes` limits content reading; larger files are skipped with a stderr warning (filename matching still applies).
-- If `inspect_new_file_contents` is `false`, `scanners` is unused.
-- If `inspect_new_file_contents` is `true` and `scanners` is omitted/empty, the default is `["php"]`.
+- Created files are scanned on their **initial close** (`IN_CLOSE_WRITE`); moved-in files are scanned immediately on `IN_MOVED_TO`.
+- Files larger than `max_scan_bytes` are skipped for content scanning (filename alerts still apply).
+- This does not scan existing files at startup or on a schedule.
+
+### `watch_modifications`
+
+Controls **whether in-place edits/appends to existing files are noticed**:
+
+| Value | Behavior |
+|---|---|
+| `false` (default) | Modification `CLOSE_WRITE` events for existing files are ignored. |
+| `true` | When an existing file is closed after being written, if its filename matches `match_extensions`/`match_names` a `file_modified` event is emitted. If `inspect_modified_file_contents` is also true, the file content is scanned for PHP/polyglot evidence and `content_match` is emitted on findings. |
+
+- Uses **`IN_CLOSE_WRITE` only** — not `IN_MODIFY` — to avoid event floods and repeated mid-write I/O.
+- The initial close of a newly created file is treated as the new-file event, not a modification.
+- A pre-existing file modified after rustwatch starts is caught.
+- Editor “write temp + rename over target” operations generate `IN_MOVED_TO`; those are treated as moved-in files and scanned according to `inspect_new_file_contents` (or modified inspection if enabled).
+- Deletions/metadata-only changes (`chmod`, `chown`) are not watched in v0.3.0.
+
+### `inspect_modified_file_contents`
+
+Controls **content scanning of modified existing files**:
+
+| Value | Behavior |
+|---|---|
+| `false` (default) | Modifications produce `file_modified` for matched filenames only; no file content is read. Lowest I/O. |
+| `true` | Requires `watch_modifications: true`. Each modified file matching the rule is read once (up to `max_scan_bytes`) and scanned; findings emit `content_match`. |
+
+- Config validation rejects `inspect_modified_file_contents: true` when `watch_modifications` is false.
+- For high-churn directories, prefer `watch_modifications: true` + `inspect_modified_file_contents: false` if you only need filename alerts, or keep `max_scan_bytes` small.
+- No `IN_MODIFY`, `IN_OPEN`, or `IN_ACCESS` events are watched; disk reads happen only once per completed close-write when content inspection is explicitly enabled.
 
 ## All options
 
@@ -80,11 +121,13 @@ Notes:
 |---|---|---|---|---|
 | `watch` | array | Yes | — | Non-empty list of watch rules |
 | `watch[].path` | string | Yes | — | Existing directory path |
-| `watch[].recursive` | boolean | No | `true` | Watch subdirectories and add watches for newly created subdirectories |
+| `watch[].recursive` | boolean | No | `true` | Watch subdirectories and add watches for new subdirectories |
 | `watch[].match_extensions` | string[] | No | `[]` | Case-insensitive extension matches; leading dot ignored; catches double extensions (`x.php.jpg`) |
 | `watch[].match_names` | string[] | No | `[]` | Case-insensitive exact filename matches |
-| `watch[].inspect_new_file_contents` | boolean | No | `false` | Read and content-scan newly created/moved-in files regardless of extension |
-| `watch[].scanners` | string[] | No | `["php"]` when scanning | Content scanner names; currently `php` |
+| `watch[].inspect_new_file_contents` | boolean | No | `false` | Content-scan newly created/moved-in files regardless of extension |
+| `watch[].watch_modifications` | boolean | No | `false` | Emit events for in-place modifications of existing files |
+| `watch[].inspect_modified_file_contents` | boolean | No | `false` | Content-scan modified existing files; requires `watch_modifications: true` |
+| `watch[].scanners` | string[] | No | `["php"]` when content scanning enabled | Content scanner names; currently `php` |
 | `log_file` | string | Yes | — | Append-only JSONL log path |
 | `webhook_url` | string | No | — | Generic HTTP(S) webhook URL for JSON POST alerts |
 | `webhook_headers` | object | No | `{}` | Extra headers for webhook requests |
@@ -92,7 +135,7 @@ Notes:
 
 ## Example configurations
 
-### Upload directory with content scanning
+### New files + modifications with content scanning
 
 ```json
 {
@@ -103,6 +146,8 @@ Notes:
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": true,
       "scanners": ["php"]
     }
   ],
@@ -112,7 +157,7 @@ Notes:
 }
 ```
 
-### Filename-only mode
+### Filename-only mode (no content reads)
 
 ```json
 {
@@ -122,7 +167,9 @@ Notes:
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar"],
       "match_names": [".htaccess"],
-      "inspect_new_file_contents": false
+      "inspect_new_file_contents": false,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": false
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl"
@@ -140,6 +187,8 @@ Notes:
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": true,
       "scanners": ["php"]
     },
     {
@@ -147,7 +196,9 @@ Notes:
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "inspect_new_file_contents": false
+      "inspect_new_file_contents": false,
+      "watch_modifications": false,
+      "inspect_modified_file_contents": false
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -157,7 +208,8 @@ Notes:
 
 ## Events generated
 
-- `filename_match` — created/moved-in filename matched `match_extensions` or `match_names`.
-- `content_match` — `inspect_new_file_contents` was enabled and the scanner detected PHP evidence inside the new file (even with an image extension).
+- `filename_match` — a created/moved-in filename matched `match_extensions` or `match_names`.
+- `file_modified` — an existing file was modified (close-after-write) and its filename matched `match_extensions`/`match_names` (requires `watch_modifications: true`).
+- `content_match` — a scanner found PHP/polyglot evidence during content inspection of a new, moved-in, or modified file.
 
-Both event types are written to `log_file` and posted to `webhook_url` (if set).
+All events are written to `log_file` and posted to `webhook_url` (if set).

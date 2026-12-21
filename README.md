@@ -1,11 +1,11 @@
 # rustwatch
 
-Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created files for embedded PHP/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
+Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created, moved-in, or modified files for embedded PHP/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
 
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.2.0`
+**Current version:** `0.3.0`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,17 +44,17 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.2.0
+# rustwatch 0.3.0
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.2.0-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.2.0-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.3.0-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.3.0-x86_64-unknown-linux-gnu.sha256
 ```
 
-Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
+Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
 
 On a completely fresh machine with no Rust installed, the `rustup` commands above are the only prerequisites. No system libraries are required beyond a C compiler/linker for the bundled Rust TLS dependency build (`gcc`, `make`, `perl` are typically already present on Linux).
 
@@ -78,6 +78,8 @@ Example config (`config.example.json`):
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": true,
       "scanners": ["php"]
     }
   ],
@@ -89,8 +91,9 @@ Example config (`config.example.json`):
 ```
 
 - `match_extensions` / `match_names` trigger immediate alerts on file create or move-in.
-- `inspect_new_file_contents: false` means filename checks only.
-- `inspect_new_file_contents: true` scans each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
+- `inspect_new_file_contents`: `false` = no content reads for new/moved-in files; `true` = read and scan each newly created/moved-in file once after it finishes writing, regardless of extension, up to `max_scan_bytes`.
+- `watch_modifications`: `true` = watch close-after-write changes to existing files; matched filenames emit `file_modified`.
+- `inspect_modified_file_contents`: requires `watch_modifications: true`; when `true`, modified existing files are read and scanned once on close-write (up to `max_scan_bytes`).
 - `scanners` is optional; default is `["php"]`.
 - `webhook_url` is optional; without it events go only to the JSONL log.
 - `webhook_headers` is optional custom header map for the webhook POST.
@@ -115,7 +118,8 @@ Events are written to `log_file` and posted to `webhook_url` as JSON:
 
 Event types:
 - `filename_match` — created/moved-in filename matched an extension or exact name.
-- `content_match` — content scanner found PHP/polyglot/dangerous-token evidence in a newly created/moved-in file.
+- `file_modified` — an existing file was modified (close-after-write) and its filename matched an extension or exact name.
+- `content_match` — content scanner found PHP/polyglot/dangerous-token evidence in a new, moved-in, or modified file.
 
 ## Systemd example (optional)
 
@@ -156,5 +160,6 @@ src/scanner/magic.rs magic-byte sniffing
 src/scanner/php.rs   built-in PHP/polyglot scanner
 scripts/release.sh   build + test + source/binary tarball packaging
 docs/USAGE.md        running the binary, per-distro requirements, config, operations
+docs/CONFIGURATION.md annotated config reference
 tests/               watcher and webhook integration tests
 ```

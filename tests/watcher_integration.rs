@@ -178,3 +178,172 @@ fn watches_creates_renames_and_polyglot_images() {
     // Cleanup temp workspace.
     fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn watches_modifications_of_existing_files() {
+    // Prepare watched directory with an existing php file before watcher starts.
+    let root = temp_dir("modified");
+    let watched = root.join("watched");
+    fs::create_dir_all(&watched).expect("watched dir");
+    let existing = watched.join("existing.php");
+    fs::write(&existing, "plain text").expect("seed existing file");
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{
+            "path": "{}",
+            "match_extensions": ["php"],
+            "watch_modifications": true,
+            "inspect_new_file_contents": false,
+            "inspect_modified_file_contents": true,
+            "scanners": ["php"]
+          }}],
+          "log_file": "{}",
+          "max_scan_bytes": 1048576
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("write config");
+
+    // Spawn watcher and wait for initial watches.
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rustwatch");
+    assert!(wait_until(Duration::from_secs(2), || log_path.exists()));
+    thread::sleep(Duration::from_millis(300));
+
+    // Modify the existing file in place with a short-echo PHP payload.
+    fs::write(&existing, "<?= system($_GET['x']) ?>").expect("modify existing");
+
+    // Expect file_modified plus content_match events.
+    let got_events = wait_until(Duration::from_secs(4), || {
+        fs::read_to_string(&log_path)
+            .map(|text| text.lines().count() >= 2)
+            .unwrap_or(false)
+    });
+    thread::sleep(Duration::from_millis(100));
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    stop_child(child);
+
+    // Parse events and verify modification alert + content scan findings.
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid json line"))
+        .collect();
+    assert!(
+        got_events,
+        "expected modification events, got {}",
+        events.len()
+    );
+    assert!(events.iter().any(|e| {
+        e["event"] == "file_modified"
+            && e["path"] == pstr(&existing)
+            && e["reasons"][0] == "extension:php"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "content_match"
+            && e["path"] == pstr(&existing)
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:php_short_echo")
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:dangerous_php_token:system")
+    }));
+
+    // Cleanup temp workspace.
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn catches_code_added_after_empty_php_file_creation() {
+    // Recreate the reported scenario: create empty php, then add code later.
+    let root = temp_dir("empty-then-code");
+    let watched = root.join("watched");
+    fs::create_dir_all(&watched).expect("watched dir");
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{
+            "path": "{}",
+            "match_extensions": ["php"],
+            "inspect_new_file_contents": true,
+            "watch_modifications": true,
+            "inspect_modified_file_contents": true,
+            "scanners": ["php"]
+          }}],
+          "log_file": "{}",
+          "max_scan_bytes": 1048576
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("write config");
+
+    // Start watcher and wait for watches to register.
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rustwatch");
+    assert!(wait_until(Duration::from_secs(2), || log_path.exists()));
+    thread::sleep(Duration::from_millis(300));
+
+    // Create empty php file: expect one filename_match event.
+    let file = watched.join("test.php");
+    fs::write(&file, b"").expect("create empty php");
+    assert!(wait_until(Duration::from_secs(3), || {
+        fs::read_to_string(&log_path)
+            .map(|t| t.lines().count() >= 1)
+            .unwrap_or(false)
+    }));
+
+    // Add executable PHP code in a later write: expect modified + content events.
+    fs::write(&file, b"<?php system($_GET['c']); ?>").expect("add code");
+    let got = wait_until(Duration::from_secs(4), || {
+        fs::read_to_string(&log_path)
+            .map(|t| t.lines().count() >= 3)
+            .unwrap_or(false)
+    });
+    thread::sleep(Duration::from_millis(100));
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    stop_child(child);
+
+    // Verify modification and content findings were logged.
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid json line"))
+        .collect();
+    assert!(got, "expected 3 events, got {}", events.len());
+    assert!(events
+        .iter()
+        .any(|e| { e["event"] == "filename_match" && e["path"] == pstr(&file) }));
+    assert!(events
+        .iter()
+        .any(|e| { e["event"] == "file_modified" && e["path"] == pstr(&file) }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "content_match"
+            && e["path"] == pstr(&file)
+            && e["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "php:php_open_tag")
+    }));
+
+    // Cleanup temp workspace.
+    fs::remove_dir_all(root).ok();
+}

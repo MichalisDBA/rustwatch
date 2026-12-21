@@ -45,6 +45,10 @@ pub struct WatchRule {
     #[serde(default)]
     pub inspect_new_file_contents: bool,
     #[serde(default)]
+    pub watch_modifications: bool,
+    #[serde(default)]
+    pub inspect_modified_file_contents: bool,
+    #[serde(default)]
     pub scanners: Vec<String>,
 }
 
@@ -114,6 +118,13 @@ impl Config {
                     rule.path.display()
                 ));
             }
+            // Modified-file content scanning only makes sense when modifications are watched.
+            if rule.inspect_modified_file_contents && !rule.watch_modifications {
+                return Err(format!(
+                    "inspect_modified_file_contents requires watch_modifications: true for {}",
+                    rule.path.display()
+                ));
+            }
             // Every explicitly requested scanner must be registered.
             for name in &rule.scanners {
                 if !scanner::is_known(name) {
@@ -131,8 +142,10 @@ impl Config {
 impl WatchRule {
     // Resolve scanner names for this rule, defaulting to ["php"] when unspecified.
     pub fn effective_scanners(&self) -> Vec<String> {
-        // Return empty when content scanning is disabled.
-        if !self.inspect_new_file_contents {
+        // Return empty when no content scanning is enabled.
+        let scan_new = self.inspect_new_file_contents;
+        let scan_modified = self.watch_modifications && self.inspect_modified_file_contents;
+        if !scan_new && !scan_modified {
             return Vec::new();
         }
         // Use configured list, or the default built-in php scanner.
@@ -187,6 +200,8 @@ mod tests {
         assert_eq!(cfg.watch.len(), 1);
         assert!(cfg.watch[0].recursive);
         assert!(!cfg.watch[0].inspect_new_file_contents);
+        assert!(!cfg.watch[0].watch_modifications);
+        assert!(!cfg.watch[0].inspect_modified_file_contents);
         assert_eq!(cfg.max_scan_bytes, 8 * 1024 * 1024);
         fs::remove_dir_all(dir).ok();
     }
@@ -204,6 +219,29 @@ mod tests {
         let mut rule = cfg.watch[0].clone();
         rule.inspect_new_file_contents = false;
         assert!(rule.effective_scanners().is_empty());
+        rule.watch_modifications = true;
+        rule.inspect_modified_file_contents = true;
+        assert_eq!(rule.effective_scanners(), vec!["php"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn modification_scan_requires_modification_watch() {
+        // Modified-file scanning is rejected unless modification watching is enabled.
+        let dir = temp_dir("modified-validation");
+        let err = Config::from_json(&minimal_json(
+            &dir,
+            r#", "inspect_modified_file_contents": true"#,
+        ))
+        .expect_err("requires watch_modifications");
+        assert!(err.contains("requires watch_modifications"));
+        let cfg = Config::from_json(&minimal_json(
+            &dir,
+            r#", "watch_modifications": true, "inspect_modified_file_contents": true"#,
+        ))
+        .expect("valid modification config");
+        assert!(cfg.watch[0].watch_modifications);
+        assert!(cfg.watch[0].inspect_modified_file_contents);
         fs::remove_dir_all(dir).ok();
     }
 

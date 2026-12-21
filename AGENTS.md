@@ -18,9 +18,14 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **No external tools**: no YARA, no ClamAV, no libmagic, no shell scripts, no dynamic plugin loading.
 - **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS). Do not add unnecessary crates.
 - **Extensible scanners**: the watcher core emits events, the path matcher checks names/extensions, and content scanners implement the `Scanner` trait and are selected by name from config. Adding a future scanner must only require adding a module, registering it, and enabling it in config.
-- **Per-watch scan switch**:
-  - `inspect_new_file_contents: false` → filename matching only; no file contents read.
-  - `inspect_new_file_contents: true` → after a newly created/renamed file completes, scan it once regardless of extension (up to `max_scan_bytes`).
+- **Per-watch scan switches**:
+  - `inspect_new_file_contents: false` → no content reads for newly created/moved-in files.
+  - `inspect_new_file_contents: true` → after a newly created/moved-in file completes, scan it once regardless of extension (up to `max_scan_bytes`).
+  - `watch_modifications: false` → in-place modifications to existing files are ignored.
+  - `watch_modifications: true` → close-after-write modifications of existing files emit `file_modified` for matched filenames; content scanning runs only when `inspect_modified_file_contents: true`.
+  - `inspect_modified_file_contents: false` → modification events do not read file contents.
+  - `inspect_modified_file_contents: true` → requires `watch_modifications: true`; modified files are scanned once on close-write (up to `max_scan_bytes`).
+- **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE` to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
 - **Built-in `php` scanner** for v1:
   - `<?php` followed by whitespace/EOF,
   - plausible `<?=` short echo code (reject random binary `<?=` noise),
@@ -42,6 +47,8 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": true,
       "scanners": ["php"]
     }
   ],
@@ -55,18 +62,20 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `recursive` defaults to `true`.
 - `match_extensions` are matched case-insensitively; a leading dot is ignored.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and `inspect_new_file_contents` is true, default is `["php"]`.
+- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php"]`.
+- `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
 - `webhook_url` and `webhook_headers` are optional; without a URL, alerts go to the JSONL log only.
-- Extensions/names trigger immediate alerts on create/move-in. Content scanning runs after `IN_CLOSE_WRITE` for created files and immediately for files moved into a watched directory.
+- Extensions/names trigger immediate `filename_match` alerts on create/move-in; `watch_modifications` emits `file_modified` on close-after-write of existing files; content scanning runs after `IN_CLOSE_WRITE` for created/modified files and immediately for files moved into a watched directory.
 
 ## Event flow
 
 1. inotify watches directories (`CREATE | MOVED_TO | CLOSE_WRITE`); recursive watch setup adds one watch per directory and dynamically watches new directories.
 2. On file create/move-in: check filename via `PathMatcher`; emit `filename_match` event if matched.
-3. If the rule has `inspect_new_file_contents: true`: scan the new file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
-4. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type.
-5. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.
-6. Ordinary image uploads with no filename match and no scanner findings produce no log line and no webhook.
+3. If the rule has `inspect_new_file_contents: true`: scan the new/moved-in file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
+4. On `CLOSE_WRITE` of an existing file when `watch_modifications: true`: emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, scan content once.
+5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type.
+6. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.
+7. Ordinary image uploads with no filename match and no scanner findings produce no log line and no webhook.
 
 ## Coding standards
 

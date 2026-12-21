@@ -29,7 +29,7 @@ pub struct Watcher {
     inotify: Inotify,
     targets: HashMap<WatchDescriptor, Vec<WatchTarget>>,
     matchers: Vec<PathMatcher>,
-    pending_scans: HashSet<(usize, PathBuf)>,
+    pending_new_files: HashSet<(usize, PathBuf)>,
 }
 
 impl Watcher {
@@ -49,7 +49,7 @@ impl Watcher {
             inotify,
             targets: HashMap::new(),
             matchers,
-            pending_scans: HashSet::new(),
+            pending_new_files: HashSet::new(),
         };
         // Register every watch root (recursively when requested).
         watcher.setup_watches()?;
@@ -195,21 +195,50 @@ impl Watcher {
             if let Some(reason) = self.matchers[rule_idx].match_path(&path) {
                 self.emit_filename_match(&path, reason);
             }
-            // Schedule content scan only when enabled for this rule.
-            if rule.inspect_new_file_contents {
-                if moved_in {
-                    self.scan_file(&path, &rule);
-                } else if created {
-                    self.pending_scans.insert((rule_idx, path.clone()));
-                }
+            // Moved-in files are complete; scan if new or modified scanning is enabled.
+            let scan_moved_in = rule.inspect_new_file_contents
+                || (rule.watch_modifications && rule.inspect_modified_file_contents);
+            if scan_moved_in && moved_in {
+                self.scan_file(&path, &rule);
+            }
+            // Track new paths so their initial close is not treated as a modification.
+            if created && (rule.inspect_new_file_contents || rule.watch_modifications) {
+                self.pending_new_files.insert((rule_idx, path.clone()));
             }
         }
 
-        // Created file finished writing: run the deferred content scan.
-        if mask.contains(EventMask::CLOSE_WRITE)
-            && self.pending_scans.remove(&(rule_idx, path.clone()))
-        {
-            self.scan_file(&path, &rule);
+        // Close of a writable file: handle initial close of new files or later modifications.
+        if mask.contains(EventMask::CLOSE_WRITE) {
+            if self.pending_new_files.remove(&(rule_idx, path.clone())) {
+                // Initial close of a newly created file: content-scan if configured.
+                if rule.inspect_new_file_contents {
+                    self.scan_file(&path, &rule);
+                }
+            } else if rule.watch_modifications {
+                // Existing file modification: alert matched paths and optionally scan content.
+                self.handle_modification(&path, rule_idx, &rule);
+            }
+        }
+    }
+
+    // Handle a completed modification of an existing file.
+    fn handle_modification(&mut self, path: &Path, rule_idx: usize, rule: &WatchRule) {
+        // Filename matches emit a dedicated modification event.
+        if let Some(reason) = self.matchers[rule_idx].match_path(path) {
+            let size = fs::metadata(path).ok().map(|meta| meta.len());
+            let event = new_event(
+                "file_modified",
+                &path.to_string_lossy(),
+                vec![reason],
+                size,
+                None,
+                None,
+            );
+            self.emit(event);
+        }
+        // Optional content scan for modified files.
+        if rule.inspect_modified_file_contents {
+            self.scan_file(path, rule);
         }
     }
 

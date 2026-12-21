@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.2.0
+tar -xzf rustwatch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.3.0
 ./rustwatch --version
-# rustwatch 0.2.0
+# rustwatch 0.3.0
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.2.0-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.3.0-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.2.0
+tar -xzf rustwatch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.3.0
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.2.0
+cd rustwatch-v0.3.0
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -171,6 +171,8 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": true,
       "scanners": ["php"]
     },
     {
@@ -178,7 +180,9 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
       "recursive": true,
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
-      "inspect_new_file_contents": false
+      "inspect_new_file_contents": false,
+      "watch_modifications": false,
+      "inspect_modified_file_contents": false
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -210,11 +214,13 @@ For a line-by-line annotated example, see [`CONFIGURATION.md`](CONFIGURATION.md)
 | `watch[].match_extensions` | No | `[]` | Case-insensitive extension list; leading dot ignored; matches final and inner extensions (e.g. `.php`, `x.php.jpg`) |
 | `watch[].match_names` | No | `[]` | Case-insensitive exact filename matches (e.g. `.user.ini`, `.htaccess`) |
 | `watch[].inspect_new_file_contents` | No | `false` | When `true`, content-scan each newly created/moved-in file regardless of extension |
+| `watch[].watch_modifications` | No | `false` | When `true`, emit `file_modified` for close-after-write changes to existing files with matched filenames |
+| `watch[].inspect_modified_file_contents` | No | `false` | When `true`, content-scan modified existing files once on close-write; requires `watch_modifications: true` |
 | `watch[].scanners` | No | `["php"]` when scanning enabled | Content scanner names; unknown names fail config validation |
 | `log_file` | Yes | — | JSONL log path (appended); parent directory is created if missing |
 | `webhook_url` | No | — | HTTP(S) endpoint for JSON POST alerts; without it events are log-only |
 | `webhook_headers` | No | `{}` | Optional custom headers for webhook POST requests |
-| `max_scan_bytes` | No | `8388608` (8 MB) | Maximum size of a created file that will be content-scanned |
+| `max_scan_bytes` | No | `8388608` (8 MB) | Maximum size of a created, moved-in, or modified file eligible for content scanning |
 
 Unknown JSON fields are rejected to catch typos.
 
@@ -222,9 +228,11 @@ Unknown JSON fields are rejected to catch typos.
 
 - Watches directories with inotify for `CREATE`, `MOVED_TO`, and `CLOSE_WRITE`.
 - **Filename match**: immediate `filename_match` event on create or move-in.
-- **Content scan enabled**: after a new file finishes writing (or immediately on move-in), it is read once up to `max_scan_bytes`, SHA-256 is computed, and the configured scanners run. No filenames/extensions are required for detection.
+- **Content scan enabled for new files**: after a new file finishes writing (or immediately on move-in), it is read once up to `max_scan_bytes`, SHA-256 is computed, configured scanners run; no filename/extension is required for detection.
+- **Modified existing files**: when `watch_modifications: true`, close-after-write modifications of files existing before or after startup emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, content is scanned once and `content_match` is emitted on findings.
+- **Low-load behavior**: watches only `CREATE | MOVED_TO | CLOSE_WRITE` (no `IN_MODIFY`, `IN_OPEN`, or `IN_ACCESS`), does no startup/full scans, and only reads files when content inspection is enabled and the file is at most `max_scan_bytes`.
 - **Normal uploads**: a new file with no filename match and no scanner findings produces no log line and no webhook.
-- **No existing-file scan at startup**; only newly created/moved-in files are checked.
+- **No existing-file scan at startup**; only new/moved-in files and, when enabled, files modified after startup are inspected.
 - **No quarantine/delete**: log and webhook only.
 - **PHP scanner detects**:
   - `<?php` followed by whitespace or EOF,
@@ -237,7 +245,7 @@ Unknown JSON fields are rejected to catch typos.
 
 ### Multiple watches
 
-Each entry in `watch` has its own matcher and scan settings. Use `inspect_new_file_contents: false` for directories where you only want filename alerts (no file reads), and `true` where uploaded files should be content-inspected.
+Each entry in `watch` has its own matcher and scan settings. Use `inspect_new_file_contents: false` and `watch_modifications: false` for filename-only alerts (no content reads). Enable `inspect_new_file_contents` for new/moved-in files and `watch_modifications` + `inspect_modified_file_contents` for modifications where content inspection is wanted.
 
 ## 5. Running
 
@@ -329,8 +337,8 @@ Event fields:
 | Field | Description |
 |---|---|
 | `time` | UTC timestamp (ISO-8601, seconds) |
-| `event` | `filename_match` or `content_match` |
-| `path` | Full path of the created/moved-in file |
+| `event` | `filename_match`, `file_modified`, or `content_match` |
+| `path` | Full path of the created/moved-in/modified file |
 | `reasons` | Matched filename rule or scanner finding labels |
 | `size` | File size in bytes when available |
 | `sha256` | SHA-256 of scanned content (content matches only) |
@@ -373,7 +381,8 @@ Common checks:
 - **Overflow warnings**: a burst of events exceeded the kernel queue; increase `max_queued_events` or reduce watched churn. The warning is written to stderr/journald.
 - **Webhook not arriving**: check DNS/HTTPS connectivity from the host, `webhook_url` format (`http://` or `https://`), and journal logs for `rustwatch: webhook ...` errors. Check the JSONL log to confirm the event was detected.
 - **Large files not scanned**: files over `max_scan_bytes` are skipped with a stderr warning; filename alerts still work.
-- **PHP hidden in an image not detected**: confirm `inspect_new_file_contents: true` on that watch rule and that the payload contains a detectable PHP tag (`<?php`/`<?=`) within the file. Inspection is content-based and does not rely on the file extension.
+- **PHP hidden in an image not detected**: confirm the relevant content-scan option is enabled on that rule (`inspect_new_file_contents` for new/moved-in files, `inspect_modified_file_contents` + `watch_modifications` for edits) and that the payload contains a detectable PHP tag (`<?php`/`<?=`) within the file. Inspection is content-based and does not rely on the file extension.
+- **Changes to existing `.php` files not logged**: confirm `watch_modifications: true`; for content findings also enable `inspect_modified_file_contents: true`.
 
 ## 8. Extending scanners
 

@@ -6,6 +6,8 @@
       "match_extensions": ["php", "phtml", "phar", "inc"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
+      "watch_modifications": true,
+      "inspect_modified_file_contents": true,
       "scanners": ["php"]
     }
   ],
