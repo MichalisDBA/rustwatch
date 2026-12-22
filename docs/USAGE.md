@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.4.7-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.7
+tar -xzf rustwatch-v0.4.8-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.8
 ./rustwatch --version
-# rustwatch 0.4.7
+# rustwatch 0.4.8
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.4.7-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.4.8-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.4.7-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.7
+tar -xzf rustwatch-v0.4.8-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.8
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.4.7
+cd rustwatch-v0.4.8
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -233,7 +233,7 @@ Unknown JSON fields are rejected to catch typos.
 - **Content scan enabled for new files**: after a new file finishes writing (or immediately on move-in when the policy applies), it is read once up to `max_scan_bytes`, SHA-256 is computed, configured scanners run; no filename/extension is required for detection.
 - **Modified existing files**: when `watch_modifications: true`, close-after-write modifications of files existing before or after startup emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, content is scanned once and `content_match` is emitted on findings.
 - **Low-load behavior**: watches only `CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF` (no `IN_MODIFY`, `IN_OPEN`, or `IN_ACCESS`), does no startup/full scans, bounds reads with a one-open symlink-safe handle and `max_scan_bytes + 1` sentinel, and only reads files when content inspection is enabled.
-- **Coverage tracking**: directory renames rebase paths; pending initial-close state is keyed by directory descriptor and basename so queued file events survive in-tree parent renames and replay only after destination identity verification (bounded buffer reports `deferred_events_dropped` on overflow); configured roots classify identity before mappings are removed and exit with `root_moved`, `root_lost`, or `root_lookup_failed`; moved-out child subtrees are retired as a unit and kernel watches are released after the last rule leaves; watch invalidation, unreadable dirs/entries, queue overflow, root loss/move/lookup failure, pending expiry/limit, and deferred-event overflow emit `coverage_lost`. Loss of a configured root exits for supervised restart. Populated incoming directories are watched for future events only.
+- **Coverage tracking**: directory renames rebase paths; pending initial-close state is keyed by directory descriptor and basename so queued file events survive in-tree parent renames (including rapid chained renames whose intermediate destination disappeared) and replay only after destination identity verification (bounded buffer reports `deferred_events_dropped` on overflow); unresolved moves are reconciled by device/inode within the rule for a bounded grace interval (5 seconds), then retired with a gap diagnostic if still unresolved; configured roots classify identity before mappings are removed and exit with `root_moved`, `root_lost`, or `root_lookup_failed`; moved-out child subtrees are retired as a unit and kernel watches are released after the last rule leaves; watch invalidation, unreadable dirs/entries, queue overflow, root loss/move/lookup failure, pending expiry/limit, and deferred-event overflow emit `coverage_lost`. Loss of a configured root exits for supervised restart. Populated incoming directories are watched for future events only.
 - **Policy matrix**: a newly created file is inspected at its initial close when `inspect_new_file_contents` is on; a completed file moved in is inspected if either new-file inspection or enabled modification inspection is on; later edits require both modification switches. See the table in `docs/CONFIGURATION.md`.
 
 ### Coverage-loss runbook

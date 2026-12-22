@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,8 @@ const PENDING_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const PENDING_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 // Bound unresolved events buffered while a directory rename is resolved.
 const DEFERRED_MAX_EVENTS: usize = 4096;
+// Grace period for a vanished intermediate rename destination to resolve.
+const UNRESOLVED_MOVE_GRACE: Duration = Duration::from_secs(5);
 
 // One watched directory mapped to its owning rule and identity.
 #[derive(Debug, Clone)]
@@ -225,6 +228,8 @@ pub struct Watcher {
     deferred: HashMap<(i32, usize), VecDeque<DeferredEvent>>,
     deferred_count: usize,
     deferred_overflow_reported: bool,
+    unresolved: HashMap<(i32, usize), Instant>,
+    superseded_until: HashMap<usize, Instant>,
     matchers: Vec<PathMatcher>,
     scanners: Vec<Vec<&'static dyn Scanner>>,
     canonical_roots: Vec<PathBuf>,
@@ -272,6 +277,8 @@ impl Watcher {
             deferred: HashMap::new(),
             deferred_count: 0,
             deferred_overflow_reported: false,
+            unresolved: HashMap::new(),
+            superseded_until: HashMap::new(),
             matchers,
             scanners,
             canonical_roots,
@@ -406,12 +413,36 @@ impl Watcher {
             });
         }
         // Replay withheld events once the destination path is verified.
+        self.unresolved.remove(&(wd_id, rule_idx));
         self.replay_deferred(wd_id, rule_idx);
         Ok(())
     }
 
     // Rewrite mapped paths after a watched directory rename.
     fn rebase_watch_paths(&mut self, old_dir: &Path, new_dir: &Path, rule_idx: usize) {
+        // Clear unresolved state for targets that now resolve beneath old_dir.
+        let resolved: Vec<(i32, usize)> = self
+            .unresolved
+            .keys()
+            .filter(|(wd_id, rule)| {
+                *rule == rule_idx
+                    && self
+                        .targets
+                        .get(wd_id)
+                        .and_then(|entry| {
+                            entry
+                                .targets
+                                .iter()
+                                .find(|target| target.rule_idx == rule_idx)
+                        })
+                        .map(|target| target.dir.starts_with(old_dir))
+                        .unwrap_or(false)
+            })
+            .copied()
+            .collect();
+        for key in resolved {
+            self.unresolved.remove(&key);
+        }
         // Update every rule target beneath the renamed directory.
         for entry in self.targets.values_mut() {
             for target in entry.targets.iter_mut() {
@@ -434,11 +465,19 @@ impl Watcher {
         // Reuse a fixed read buffer for all event batches.
         let mut buffer = [0u8; 8192];
         loop {
-            // Wait for the next batch of inotify events.
-            let events = self
-                .inotify
-                .read_events_blocking(&mut buffer)
-                .map_err(|err| format!("inotify read failed: {err}"))?;
+            let now = Instant::now();
+            self.expire_unresolved(now);
+            // Wake for unresolved deadlines while waiting for more events.
+            let events = if let Some(timeout_ms) = self.unresolved_timeout_ms(now) {
+                self.wait_for_events(timeout_ms)?;
+                self.inotify
+                    .read_events(&mut buffer)
+                    .map_err(|err| format!("inotify read failed: {err}"))?
+            } else {
+                self.inotify
+                    .read_events_blocking(&mut buffer)
+                    .map_err(|err| format!("inotify read failed: {err}"))?
+            };
             for event in events {
                 let fs_event = FsEvent {
                     wd_id: event.wd.get_watch_descriptor_id(),
@@ -447,6 +486,90 @@ impl Watcher {
                 };
                 self.dispatch_event(fs_event)?;
             }
+        }
+    }
+
+    // Retire unresolved directory targets whose move grace period elapsed.
+    fn expire_unresolved(&mut self, now: Instant) {
+        // Drop expired intermediate-destination markers.
+        self.superseded_until.retain(|_, deadline| *deadline > now);
+        // Retire targets whose destination could not be resolved in time.
+        let expired: Vec<(i32, usize)> = self
+            .unresolved
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.unresolved.remove(&key);
+            let target = self.targets.get(&key.0).and_then(|entry| {
+                entry
+                    .targets
+                    .iter()
+                    .find(|target| target.rule_idx == key.1)
+                    .cloned()
+            });
+            if let Some(target) = target {
+                eprintln!(
+                    "rustwatch: unresolved directory move timed out for {}",
+                    target.dir.display()
+                );
+                self.retire_subtree(key.1, &target.dir);
+            }
+        }
+    }
+
+    // Milliseconds until the earliest unresolved move deadline.
+    fn unresolved_timeout_ms(&self, now: Instant) -> Option<i32> {
+        // Convert remaining grace time without overflowing poll timeouts.
+        let earliest = self.unresolved.values().min().copied()?;
+        let remaining = earliest.saturating_duration_since(now);
+        Some(remaining.as_millis().min(i32::MAX as u128) as i32)
+    }
+
+    // Poll the inotify descriptor with a bounded timeout.
+    fn wait_for_events(&mut self, timeout_ms: i32) -> Result<(), String> {
+        // Wait for readability or deadline; retry EINTR transparently.
+        let mut pollfd = libc::pollfd {
+            fd: self.inotify.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let result = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if result >= 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll failed: {err}"));
+        }
+    }
+
+    // Keep a stale child unresolved while a superseded rename may resolve.
+    fn defer_or_retire_moved(&mut self, wd_id: i32, target: &WatchTarget, now: Instant) {
+        // Existing unresolved targets wait until their bounded deadline.
+        let key = (wd_id, target.rule_idx);
+        if let Some(deadline) = self.unresolved.get(&key).copied() {
+            if now < deadline {
+                return;
+            }
+            self.unresolved.remove(&key);
+            self.retire_subtree(target.rule_idx, &target.dir);
+            return;
+        }
+        // A vanished destination on this rule suggests a chained in-tree rename.
+        let superseded = self
+            .superseded_until
+            .get(&target.rule_idx)
+            .map(|deadline| now < *deadline)
+            .unwrap_or(false);
+        if superseded {
+            self.unresolved.insert(key, now + UNRESOLVED_MOVE_GRACE);
+        } else {
+            self.retire_subtree(target.rule_idx, &target.dir);
         }
     }
 
@@ -502,19 +625,23 @@ impl Watcher {
                 _ => self.fail_root(root, "root_moved", None),
             };
         }
-        // In-tree moves were rebased by MOVED_TO; stale children moved out.
+        // In-tree moves were rebased by MOVED_TO; stale children may still resolve.
+        let now = Instant::now();
         for (target, identity) in classified {
             match identity {
-                TargetIdentity::Same => self.replay_deferred(wd_id, target.rule_idx),
+                TargetIdentity::Same => {
+                    self.unresolved.remove(&(wd_id, target.rule_idx));
+                    self.replay_deferred(wd_id, target.rule_idx);
+                }
                 TargetIdentity::LookupError(detail) => {
                     eprintln!(
                         "rustwatch: cannot verify moved directory {}: {detail}",
                         target.dir.display()
                     );
-                    self.retire_subtree(target.rule_idx, &target.dir);
+                    self.defer_or_retire_moved(wd_id, &target, now);
                 }
                 TargetIdentity::Replaced | TargetIdentity::Missing => {
-                    self.retire_subtree(target.rule_idx, &target.dir);
+                    self.defer_or_retire_moved(wd_id, &target, now);
                 }
             }
         }
@@ -553,6 +680,7 @@ impl Watcher {
         // The kernel removed this watch; report every non-root rule target lost.
         self.targets.remove(&wd_id);
         self.remove_deferred_for_wd(wd_id);
+        self.unresolved.retain(|(wd, _), _| *wd != wd_id);
         for (target, _) in classified {
             self.pending.clear_for_wd(target.rule_idx, wd_id);
             self.emit_coverage_lost(&target.dir, "watch_invalidated");
@@ -632,8 +760,18 @@ impl Watcher {
             return;
         }
         if let Err(err) = self.add_tree(path, rule_idx, true) {
-            eprintln!("rustwatch: cannot watch new dir {}: {err}", path.display());
-            self.emit_coverage_lost(path, "directory_watch_failed");
+            // A vanished intermediate rename destination resolves on the next move.
+            let vanished = matches!(
+                fs::metadata(path),
+                Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+            if vanished {
+                self.superseded_until
+                    .insert(rule_idx, Instant::now() + UNRESOLVED_MOVE_GRACE);
+            } else {
+                eprintln!("rustwatch: cannot watch new dir {}: {err}", path.display());
+                self.emit_coverage_lost(path, "directory_watch_failed");
+            }
         }
     }
 
@@ -765,6 +903,8 @@ impl Watcher {
         let path = target.dir.clone();
         self.pending.clear_rule(target.rule_idx);
         self.remove_deferred_for_rule(target.rule_idx);
+        self.unresolved
+            .retain(|(_, rule), _| *rule != target.rule_idx);
         self.emit_coverage_lost(&path, reason);
         let message = match reason {
             "root_moved" => format!("watched root moved: {}", path.display()),
@@ -826,6 +966,7 @@ impl Watcher {
             }
             if removed {
                 retired_any = true;
+                self.unresolved.remove(&(wd_id, rule_idx));
                 self.pending.clear_for_wd(rule_idx, wd_id);
                 self.remove_deferred_key((wd_id, rule_idx));
             }
@@ -1747,6 +1888,356 @@ mod tests {
                 .any(|target| target.rule_idx == 0 && target.dir == child)));
             fs::remove_dir_all(dir).ok();
         }
+    }
+
+    // Run a deterministic two-rename sequence and assert final-path policy.
+    fn assert_chained_parent_rename(policy: (bool, bool, bool), split_moves: bool) {
+        // Prepare watched tree and capture descriptors before both renames.
+        let dir = temp_dir("chained-rename");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        let nested = child.join("nested");
+        fs::create_dir_all(&nested).expect("dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{
+                "path": "{}",
+                "recursive": true,
+                "match_extensions": ["flag"],
+                "inspect_new_file_contents": {},
+                "watch_modifications": {},
+                "inspect_modified_file_contents": {},
+                "scanners": ["php"]
+              }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            policy.0,
+            policy.1,
+            policy.2,
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let root_wd = wd_for(&watcher, 0, &watched);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let nested_wd = wd_for(&watcher, 0, &nested);
+        // Both renames complete before dispatch so the intermediate path vanished.
+        let middle = watched.join("processing");
+        let final_dir = watched.join("published");
+        fs::rename(&child, &middle).expect("first rename");
+        fs::rename(&middle, &final_dir).expect("second rename");
+        let file = final_dir.join("nested").join("report.flag");
+        fs::write(&file, b"<?php ").expect("write file");
+        // Queue the initial create on the nested descriptor.
+        watcher
+            .dispatch_event(named_event(nested_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch create");
+        if split_moves {
+            // Split each rename phase across separate dispatch batches.
+            watcher
+                .dispatch_event(named_event(
+                    root_wd,
+                    EventMask::MOVED_TO | EventMask::ISDIR,
+                    "processing",
+                ))
+                .expect("dispatch vanished destination");
+            watcher
+                .dispatch_event(FsEvent {
+                    wd_id: child_wd,
+                    mask: EventMask::MOVE_SELF,
+                    name: None,
+                })
+                .expect("dispatch first move self");
+            assert!(watcher.unresolved.contains_key(&(child_wd, 0)));
+            assert!(!logged_events(&log)
+                .iter()
+                .any(|event| event.event == "coverage_lost"));
+            watcher
+                .dispatch_event(named_event(
+                    root_wd,
+                    EventMask::MOVED_TO | EventMask::ISDIR,
+                    "published",
+                ))
+                .expect("dispatch final destination");
+            assert!(!watcher.unresolved.contains_key(&(child_wd, 0)));
+        } else {
+            // First destination is gone before dispatch; final resolves in tree.
+            watcher
+                .dispatch_event(named_event(
+                    root_wd,
+                    EventMask::MOVED_TO | EventMask::ISDIR,
+                    "processing",
+                ))
+                .expect("dispatch vanished destination");
+            watcher
+                .dispatch_event(FsEvent {
+                    wd_id: child_wd,
+                    mask: EventMask::MOVE_SELF,
+                    name: None,
+                })
+                .expect("dispatch first move self");
+            watcher
+                .dispatch_event(named_event(
+                    root_wd,
+                    EventMask::MOVED_TO | EventMask::ISDIR,
+                    "published",
+                ))
+                .expect("dispatch final destination");
+        }
+        // Second self-move confirms the resolved destination; close scans once.
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: child_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch second move self");
+        watcher
+            .dispatch_event(named_event(
+                nested_wd,
+                EventMask::CLOSE_WRITE,
+                "report.flag",
+            ))
+            .expect("dispatch close");
+        let events = logged_events(&log);
+        let final_types: Vec<String> = events
+            .iter()
+            .filter(|event| event.path == file.to_string_lossy())
+            .map(|event| event.event.clone())
+            .collect();
+        let switch_profile = match policy {
+            (true, false, false) => true,
+            (false, true, true) => false,
+            (true, true, true) => true,
+            _ => panic!("unsupported test policy"),
+        };
+        if switch_profile {
+            assert_eq!(final_types, vec!["filename_match", "content_match"]);
+        } else {
+            assert_eq!(final_types, vec!["filename_match"]);
+        }
+        assert!(!events.iter().any(|event| {
+            event.path.contains("/child/") || event.path.contains("/processing/")
+        }));
+        assert!(!events.iter().any(|event| event.event == "coverage_lost"));
+        assert!(!events.iter().any(|event| event.event == "file_modified"));
+        // Later edit follows the policy switches exactly once.
+        fs::write(&file, b"<?php  ").expect("edit file");
+        watcher
+            .dispatch_event(named_event(
+                nested_wd,
+                EventMask::CLOSE_WRITE,
+                "report.flag",
+            ))
+            .expect("dispatch edit close");
+        let later_types: Vec<String> = logged_events(&log)
+            .into_iter()
+            .filter(|event| event.path == file.to_string_lossy())
+            .map(|event| event.event)
+            .collect();
+        if policy.1 {
+            if switch_profile {
+                assert_eq!(
+                    later_types,
+                    vec![
+                        "filename_match",
+                        "content_match",
+                        "file_modified",
+                        "content_match"
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    later_types,
+                    vec!["filename_match", "file_modified", "content_match"]
+                );
+            }
+        } else {
+            assert_eq!(later_types, vec!["filename_match", "content_match"]);
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn chained_parent_rename_with_vanished_destination_replays_final_path() {
+        // First destination already disappeared before dispatch.
+        for policy in [
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert_chained_parent_rename(policy, false);
+        }
+    }
+
+    #[test]
+    fn chained_parent_rename_split_across_reads_replays_final_path() {
+        // Renames split across dispatch batches still preserve queued state.
+        for policy in [
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert_chained_parent_rename(policy, true);
+        }
+    }
+
+    #[test]
+    fn chained_rename_replays_for_two_overlapping_rules() {
+        // Rapid rename beneath an overlapping parent/child pair resolves both.
+        let dir = temp_dir("chained-overlap");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        let inner = child.join("inner");
+        fs::create_dir_all(&inner).expect("dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [
+                {{ "path": "{}", "recursive": true,
+                   "match_extensions": ["flag"], "inspect_new_file_contents": true,
+                   "scanners": ["php"] }},
+                {{ "path": "{}", "recursive": true,
+                   "match_extensions": ["flag"], "inspect_new_file_contents": true,
+                   "scanners": ["php"] }}
+              ],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            child.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let inner_wd = wd_for(&watcher, 0, &inner);
+        let middle = child.join("mid");
+        let final_dir = child.join("final");
+        fs::rename(&inner, &middle).expect("first rename");
+        fs::rename(&middle, &final_dir).expect("second rename");
+        let file = final_dir.join("report.flag");
+        fs::write(&file, b"<?php ").expect("write");
+        watcher
+            .dispatch_event(named_event(inner_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch create");
+        watcher
+            .dispatch_event(named_event(
+                child_wd,
+                EventMask::MOVED_TO | EventMask::ISDIR,
+                "mid",
+            ))
+            .expect("dispatch vanished destination");
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: inner_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch first move self");
+        assert!(watcher.unresolved.contains_key(&(inner_wd, 0)));
+        assert!(watcher.unresolved.contains_key(&(inner_wd, 1)));
+        watcher
+            .dispatch_event(named_event(
+                child_wd,
+                EventMask::MOVED_TO | EventMask::ISDIR,
+                "final",
+            ))
+            .expect("dispatch final destination");
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: inner_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch second move self");
+        watcher
+            .dispatch_event(named_event(inner_wd, EventMask::CLOSE_WRITE, "report.flag"))
+            .expect("dispatch close");
+        let events = logged_events(&log);
+        let final_types: Vec<String> = events
+            .iter()
+            .filter(|event| event.path == file.to_string_lossy())
+            .map(|event| event.event.clone())
+            .collect();
+        assert_eq!(
+            final_types,
+            vec![
+                "filename_match",
+                "filename_match",
+                "content_match",
+                "content_match"
+            ]
+        );
+        assert!(!events
+            .iter()
+            .any(|event| { event.path.contains("/inner/") || event.path.contains("/mid/") }));
+        assert!(!events.iter().any(|event| event.event == "coverage_lost"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unresolved_move_expires_and_reports_gap() {
+        // A chained move that never resolves is retired after the grace period.
+        let dir = temp_dir("unresolved-timeout");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        fs::create_dir_all(&child).expect("dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{
+                "path": "{}",
+                "recursive": true,
+                "match_extensions": ["flag"],
+                "inspect_new_file_contents": true
+              }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let root_wd = wd_for(&watcher, 0, &watched);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let middle = watched.join("processing");
+        let outside = dir.join("outside");
+        fs::rename(&child, &middle).expect("first rename");
+        fs::rename(&middle, &outside).expect("move outside");
+        watcher
+            .dispatch_event(named_event(child_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch create");
+        watcher
+            .dispatch_event(named_event(
+                root_wd,
+                EventMask::MOVED_TO | EventMask::ISDIR,
+                "processing",
+            ))
+            .expect("dispatch vanished destination");
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: child_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch move self");
+        assert!(watcher.unresolved.contains_key(&(child_wd, 0)));
+        watcher.expire_unresolved(Instant::now() + UNRESOLVED_MOVE_GRACE + Duration::from_secs(1));
+        assert!(watcher.unresolved.is_empty());
+        assert!(!watcher.targets.contains_key(&child_wd));
+        assert!(watcher.pending.entries.is_empty());
+        assert_eq!(watcher.deferred_count, 0);
+        let events = logged_events(&log);
+        assert!(events.iter().any(|event| {
+            event.event == "coverage_lost"
+                && event.path == child.to_string_lossy()
+                && event
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "watch_invalidated")
+        }));
+        assert!(!events.iter().any(|event| event.event == "filename_match"));
+        assert!(!events.iter().any(|event| event.event == "content_match"));
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

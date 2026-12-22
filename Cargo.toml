@@ -1,6 +1,6 @@
 [package]
 name = "rustwatch"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 description = "Lightweight, generic Linux file watcher with PHP/polyglot content scanning and webhook alerts."
 license = "MIT"
