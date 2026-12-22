@@ -5,7 +5,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.4.9`
+**Current version:** `0.5.0`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,14 +44,14 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.4.9
+# rustwatch 0.5.0
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.4.9-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.4.9-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.4.9-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.5.0-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.5.0-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -87,6 +87,7 @@ Example config (`config.example.json`):
   "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {},
+  "webhook_format": "generic",
   "max_scan_bytes": 8388608
 }
 ```
@@ -98,6 +99,7 @@ Example config (`config.example.json`):
 - `scanners` is optional; default is `["php", "python", "shell"]`.
 - `webhook_enabled` (default `true`) can disable webhook delivery; `webhook_url` is optional and validated as a complete HTTP(S) URL; without a URL or with webhooks disabled, events go only to the JSONL log. Webhook delivery is best effort with a bounded 256-event queue; overflow drops webhook copies with a rate-limited warning while JSONL logging continues.
 - `webhook_headers` is optional custom header map for the webhook POST.
+- `webhook_format` is optional: `"generic"` (default) sends the raw event JSON; `"discord"` wraps the event in Discord's `content` payload format (truncated to 2000 characters, mentions disabled).
 - `log_file` is appended as JSON Lines (one event per line).
 - `recursive` defaults to `true`.
 

@@ -15,5 +15,6 @@
   "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {},
+  "webhook_format": "generic",
   "max_scan_bytes": 8388608
 }

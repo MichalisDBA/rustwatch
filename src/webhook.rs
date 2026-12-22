@@ -7,12 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config::WebhookFormat;
 use crate::event::Event;
 
 // Bounded webhook queue size (events waiting for HTTP delivery).
 const WEBHOOK_QUEUE_CAPACITY: usize = 256;
 // Minimum interval between repeated overload/disconnect warnings.
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
+// Discord webhook content character limit.
+const DISCORD_CONTENT_LIMIT: usize = 2000;
 
 // Non-blocking alert sender backed by one background worker thread.
 pub struct AlertSender {
@@ -29,6 +32,16 @@ impl AlertSender {
     pub fn new(
         webhook_url: Option<String>,
         headers: HashMap<String, String>,
+    ) -> Result<Self, String> {
+        // Preserve the generic webhook payload for callers using the original API.
+        Self::with_format(webhook_url, headers, WebhookFormat::Generic)
+    }
+
+    // Start a worker with an explicit webhook payload format.
+    pub fn with_format(
+        webhook_url: Option<String>,
+        headers: HashMap<String, String>,
+        format: WebhookFormat,
     ) -> Result<Self, String> {
         // Counters/warning state are shared with the sender; worker exits on drop.
         let dropped_full = Arc::new(AtomicU64::new(0));
@@ -58,8 +71,8 @@ impl AlertSender {
                     .build();
                 // Deliver events one by one until the sender is dropped.
                 while let Ok(event) = rx.recv() {
-                    // Serialize event JSON for the POST body.
-                    let payload = match serde_json::to_string(&event) {
+                    // Serialize the configured payload format for the POST body.
+                    let payload = match payload_for_format(format, &event) {
                         Ok(value) => value,
                         Err(err) => {
                             eprintln!("rustwatch: webhook serialize failed: {err}");
@@ -150,6 +163,54 @@ impl AlertSender {
     }
 }
 
+// Serialize one event in the configured webhook payload format.
+fn payload_for_format(format: WebhookFormat, event: &Event) -> Result<String, serde_json::Error> {
+    // Generic keeps the raw event JSON; Discord wraps content for its API.
+    match format {
+        WebhookFormat::Generic => serde_json::to_string(event),
+        WebhookFormat::Discord => {
+            let payload = serde_json::json!({
+                "content": discord_content(event),
+                "allowed_mentions": { "parse": [] }
+            });
+            serde_json::to_string(&payload)
+        }
+    }
+}
+
+// Build bounded human-readable Discord content from one event.
+fn discord_content(event: &Event) -> String {
+    // Summarize core event fields without exposing anything outside the event.
+    let mut content = format!("rustwatch: {}\npath: {}", event.event, event.path);
+    if !event.reasons.is_empty() {
+        content.push_str(&format!("\nreasons: {}", event.reasons.join(", ")));
+    }
+    if let Some(size) = event.size {
+        content.push_str(&format!("\nsize: {size}"));
+    }
+    if let Some(magic) = &event.magic {
+        content.push_str(&format!("\nmagic: {magic}"));
+    }
+    if let Some(sha256) = &event.sha256 {
+        content.push_str(&format!("\nsha256: {sha256}"));
+    }
+    if let Some(path_bytes_hex) = &event.path_bytes_hex {
+        content.push_str(&format!("\npath_bytes_hex: {path_bytes_hex}"));
+    }
+    truncate_chars(&content, DISCORD_CONTENT_LIMIT)
+}
+
+// Truncate text safely at a character limit.
+fn truncate_chars(text: &str, limit: usize) -> String {
+    // Keep short strings unchanged; mark truncated output with an ellipsis.
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +252,51 @@ mod tests {
         assert_eq!(parsed["event"], "content_match");
         assert_eq!(parsed["reasons"][1], "php:image_polyglot");
         assert_eq!(parsed["magic"], "jpeg");
+    }
+
+    #[test]
+    fn discord_payload_wraps_content_and_truncates_safely() {
+        // Short Discord payload has content, no top-level event key, and no mentions.
+        let event = new_event(
+            "content_match",
+            "/tmp/example.php",
+            vec!["php:php_open_tag".into()],
+            Some(42),
+            Some("abc".into()),
+            Some("php".into()),
+        );
+        let text = payload_for_format(WebhookFormat::Discord, &event).expect("discord json");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        assert!(parsed.get("event").is_none());
+        let content = parsed["content"].as_str().expect("content");
+        assert!(content.contains("rustwatch: content_match"));
+        assert!(content.contains("path: /tmp/example.php"));
+        assert!(content.contains("reasons: php:php_open_tag"));
+        assert!(content.contains("sha256: abc"));
+        assert_eq!(parsed["allowed_mentions"]["parse"], serde_json::json!([]));
+
+        // Long multibyte content stays valid UTF-8 and within Discord's limit.
+        let long_path = format!("/tmp/{}.php", "é".repeat(2500));
+        let long_event = new_event(
+            "filename_match",
+            &long_path,
+            vec!["extension:php".into()],
+            None,
+            None,
+            None,
+        );
+        let long_text =
+            payload_for_format(WebhookFormat::Discord, &long_event).expect("long discord json");
+        let long_parsed: serde_json::Value = serde_json::from_str(&long_text).expect("parse long");
+        let long_content = long_parsed["content"].as_str().expect("long content");
+        assert!(long_content.chars().count() <= DISCORD_CONTENT_LIMIT);
+        assert!(long_content.ends_with('…'));
+
+        // Generic payload remains the unchanged raw event JSON.
+        let generic = payload_for_format(WebhookFormat::Generic, &event).expect("generic json");
+        let generic_parsed: serde_json::Value = serde_json::from_str(&generic).expect("parse");
+        assert_eq!(generic_parsed["event"], "content_match");
+        assert!(generic_parsed.get("content").is_none());
     }
 
     #[test]

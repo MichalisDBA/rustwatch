@@ -70,6 +70,10 @@ Unknown fields are rejected so typos are caught immediately.
     "Authorization": "Bearer your-token"
   },
 
+  // Optional webhook payload format (default: "generic").
+  // "generic" = raw event JSON; "discord" = Discord webhook content payload.
+  "webhook_format": "generic",
+
   // Maximum bytes read for one content scan (default: 8388608 = 8 MB).
   "max_scan_bytes": 8388608
 }
@@ -142,6 +146,7 @@ Controls **content scanning of modified existing files**:
 | `webhook_enabled` | boolean | No | `true` | Enable/disable webhook delivery; `false` forces log-only mode |
 | `webhook_url` | string | No | — | Generic HTTP(S) webhook URL for JSON POST alerts |
 | `webhook_headers` | object | No | `{}` | Extra headers for webhook requests |
+| `webhook_format` | string | No | `"generic"` | Webhook payload format: `generic` (raw event JSON) or `discord` (Discord webhook `content` payload) |
 | `max_scan_bytes` | integer | No | `8388608` | Maximum file size eligible for content scanning |
 
 ## Example configurations
@@ -281,4 +286,4 @@ Heuristics can produce false positives/negatives; tune on your data and keep def
 - `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_entry_unreadable`, `directory_watch_failed`, `root_moved`, `root_lost`, `root_lookup_failed`, `pending_entries_expired`, `pending_limit_reached`, `pending_limit_recovered:<count>`, `deferred_events_dropped`). Global events (`inotify_queue_overflow`, `pending_entries_expired`, `deferred_events_dropped`, recovery) use an empty `path`; root/subtree events carry the affected path. Loss of a configured watch root (or a root lookup failure) terminates with an error so a supervisor can restart it; the pending expiry summary is emitted once per nonempty sweep even when no entry is inserted.
 - When a path contains non-UTF-8 bytes, events also include `path_bytes_hex` with the raw Unix path bytes (ordinary UTF-8 paths omit the field).
 
-All events are written to `log_file` and optionally posted to `webhook_url` (if enabled and set). Logging flushes the user-space buffer, not `fsync`; recent lines may be lost on OS crash/power loss. Webhook delivery is best effort: the queue holds 256 events, overflow drops webhook copies with a rate-limited warning while JSONL logging continues; a later successful enqueue summarizes dropped copies, and disconnects use a separate warning timer.
+All events are written to `log_file` and optionally posted to `webhook_url` (if enabled and set). With `webhook_format: "generic"` (default), the POST body is the event JSON shown above. With `webhook_format: "discord"`, the body is `{"content": "...", "allowed_mentions": {"parse": []}}` with a human-readable summary truncated to Discord's 2000-character content limit. Logging flushes the user-space buffer, not `fsync`; recent lines may be lost on OS crash/power loss. Webhook delivery is best effort: the queue holds 256 events, overflow drops webhook copies with a rate-limited warning while JSONL logging continues; a later successful enqueue summarizes dropped copies, and disconnects use a separate warning timer.

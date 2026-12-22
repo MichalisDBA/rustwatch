@@ -13,7 +13,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **Generic watcher**: never hardcode server paths, domains, site names, or deployment locations in source or defaults. All watched paths and settings come from the JSON config.
 - **Single binary + single JSON config**.
 - **Linux inotify** via the `inotify` crate (no Tokio, no polling loop, no full-directory rescans).
-- **Webhook-only alerting**: generic HTTP(S) JSON POST via `webhook_url`; `webhook_enabled` (default `true`) can disable delivery while keeping the URL configured. No Telegram/Slack/email/provider-specific integrations.
+- **Webhook-only alerting**: generic HTTP(S) JSON POST via `webhook_url`; `webhook_enabled` (default `true`) can disable delivery while keeping the URL configured. Optional `webhook_format` defaults to `generic`; `discord` wraps events in Discord's `content` payload format. No Telegram/Slack/email integrations.
 - **JSONL event log** alongside webhook alerts.
 - **No external tools**: no YARA, no ClamAV, no libmagic, no shell scripts, no dynamic plugin loading.
 - **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS), `url` (endpoint validation), `libc` (`O_NOFOLLOW`/`O_NONBLOCK` flags). Do not add unnecessary crates.
@@ -34,11 +34,11 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
 - **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.4.9** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.4.9. Log + webhook only.
+- **No short-tag `<?` scanning in v0.5.0** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.5.0. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, or invalid webhook URL.
 
-## Config schema (v0.4.9)
+## Config schema (v0.5.0)
 
 ```json
 {
@@ -58,6 +58,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   "webhook_enabled": true,
   "webhook_url": "https://example.com/webhook",
   "webhook_headers": {},
+  "webhook_format": "generic",
   "max_scan_bytes": 8388608
 }
 ```
@@ -68,7 +69,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines with related shell-specific syntax (JS `export`/functions/loops/minified assignments excluded; ambiguous method-shaped functions require related shell commands); Python weak imports require validated Python import grammar (Node/JS imports rejected), and weak obfuscation requires bounded Python builtin calls plus related chain evidence; mixed-language image findings keep scanner-qualified `image_polyglot` labels.
 - `webhook_enabled` defaults to `true`; set `false` to disable webhook delivery even if `webhook_url` is set (log-only).
 - `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
-- `webhook_url` (valid HTTP(S) URL with host) and `webhook_headers` (valid HTTP token names/visible values) are validated at startup; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only. Webhook delivery is best effort; a full 256-slot queue drops webhook copies with a rate-limited warning while JSONL logging continues.
+- `webhook_url` (valid HTTP(S) URL with host), `webhook_headers` (valid HTTP token names/visible values), and `webhook_format` (`generic` or `discord`) are validated at startup; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only. Generic format sends raw event JSON; Discord format sends `content` bounded to 2000 characters with mentions disabled. Webhook delivery is best effort; a full 256-slot queue drops webhook copies with a rate-limited warning while JSONL logging continues.
 - Extensions/names trigger immediate `filename_match` alerts on create/move-in; `watch_modifications` emits `file_modified` on close-after-write of existing files; content scanning runs after `IN_CLOSE_WRITE` for created/modified files and immediately for files moved into a watched directory.
 
 ## Event flow
@@ -78,7 +79,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 3. If the rule has `inspect_new_file_contents: true`: scan the new file once at initial close and moved-in files per the policy matrix (content, size cap, SHA-256, magic sniff, configured scanners).
 4. On `CLOSE_WRITE` of an existing file when `watch_modifications: true`: emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, scan content once.
 5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type (`php` for PHP, image types for polyglot images, `text` for plain Python/shell scripts). Non-UTF-8 paths include optional `path_bytes_hex`; all watcher events use the same path-aware constructor.
-6. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.
+6. Write every emitted event as one JSON line to the log; send the event to the webhook worker if configured (generic event JSON or Discord content format per `webhook_format`).
 7. Ordinary image uploads with no filename match and no scanner findings produce no log line and no webhook.
 
 ## Coding standards

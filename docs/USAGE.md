@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.4.9-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.9
+tar -xzf rustwatch-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.5.0
 ./rustwatch --version
-# rustwatch 0.4.9
+# rustwatch 0.5.0
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.4.9-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.5.0-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.4.9-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.9
+tar -xzf rustwatch-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.5.0
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.4.9
+cd rustwatch-v0.5.0
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -191,6 +191,7 @@ sudo tee /etc/rustwatch.json >/dev/null <<'EOF'
   "webhook_headers": {
     "Authorization": "Bearer replace-with-token"
   },
+  "webhook_format": "generic",
   "max_scan_bytes": 8388608
 }
 EOF
@@ -222,6 +223,7 @@ For a line-by-line annotated example, see [`CONFIGURATION.md`](CONFIGURATION.md)
 | `webhook_enabled` | No | `true` | Enable/disable webhook delivery; `false` keeps logging active but sends no webhook |
 | `webhook_url` | No | — | HTTP(S) endpoint for JSON POST alerts; without it or with `webhook_enabled: false`, events are log-only |
 | `webhook_headers` | No | `{}` | Optional custom headers for webhook POST requests |
+| `webhook_format` | No | `"generic"` | Payload format: `generic` (raw event JSON) or `discord` (Discord webhook `content` payload) |
 | `max_scan_bytes` | No | `8388608` (8 MB) | Maximum size of a created, moved-in, or modified file eligible for content scanning |
 
 Unknown JSON fields are rejected to catch typos.
@@ -363,7 +365,7 @@ Event fields:
 
 Webhook delivery:
 - One background worker thread; a slow/failing webhook does not block file watching.
-- Sends `POST` with `Content-Type: application/json` and any configured `webhook_headers`.
+- Sends `POST` with `Content-Type: application/json` and any configured `webhook_headers`. `webhook_format: "generic"` sends the raw event JSON; `"discord"` sends Discord's `content` payload format with content truncated to 2000 characters and mentions disabled.
 - Disabled cleanly when `webhook_enabled: false`; logs still record every event.
 - Bounded queue (256 events); a slow/unreachable consumer drops extra webhook copies with rate-limited stderr warnings while JSONL logging continues. Best-effort delivery; no retry queue or disk spool.
 - 5-second timeout; transport/HTTP errors are printed to stderr without exposing webhook URLs/secrets.

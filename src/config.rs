@@ -17,6 +17,30 @@ fn default_true() -> bool {
     true
 }
 
+// Default webhook payload format stays the generic event JSON.
+fn default_webhook_format() -> String {
+    "generic".to_string()
+}
+
+// Supported webhook payload formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebhookFormat {
+    Generic,
+    Discord,
+}
+
+impl WebhookFormat {
+    // Parse the configured webhook_format value.
+    pub fn parse(value: &str) -> Option<Self> {
+        // Match exact lowercase format names from config.
+        match value {
+            "generic" => Some(Self::Generic),
+            "discord" => Some(Self::Discord),
+            _ => None,
+        }
+    }
+}
+
 // Top-level rustwatch configuration.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +53,8 @@ pub struct Config {
     pub webhook_url: Option<String>,
     #[serde(default)]
     pub webhook_headers: HashMap<String, String>,
+    #[serde(default = "default_webhook_format")]
+    pub webhook_format: String,
     #[serde(default = "default_max_scan_bytes")]
     pub max_scan_bytes: u64,
 }
@@ -66,6 +92,7 @@ impl std::fmt::Debug for Config {
                 &self.webhook_url.as_ref().map(|_| "<redacted>"),
             )
             .field("webhook_headers", &self.webhook_headers.len())
+            .field("webhook_format", &self.webhook_format)
             .field("max_scan_bytes", &self.max_scan_bytes)
             .finish()
     }
@@ -106,6 +133,12 @@ impl Config {
         }
     }
 
+    // Resolve the validated webhook payload format.
+    pub fn webhook_format_kind(&self) -> WebhookFormat {
+        // Validation guarantees a known value; fall back defensively to generic.
+        WebhookFormat::parse(&self.webhook_format).unwrap_or(WebhookFormat::Generic)
+    }
+
     // Validate all configured paths, scanners, and settings.
     pub fn validate(&self) -> Result<(), String> {
         // At least one watch root is required.
@@ -119,6 +152,10 @@ impl Config {
         // Scan limit must be positive to avoid reading nothing.
         if self.max_scan_bytes == 0 {
             return Err("max_scan_bytes must be greater than 0".to_string());
+        }
+        // Webhook payload format must be a known format name.
+        if WebhookFormat::parse(&self.webhook_format).is_none() {
+            return Err("unknown webhook_format (expected: generic, discord)".to_string());
         }
         // Webhook URL, if present, must be a complete HTTP(S) URL with a host.
         if let Some(url_string) = &self.webhook_url {
@@ -291,6 +328,8 @@ mod tests {
         assert!(!cfg.watch[0].inspect_modified_file_contents);
         assert!(cfg.webhook_enabled);
         assert!(cfg.active_webhook_url().is_none());
+        assert_eq!(cfg.webhook_format, "generic");
+        assert_eq!(cfg.webhook_format_kind(), WebhookFormat::Generic);
         assert_eq!(cfg.max_scan_bytes, 8 * 1024 * 1024);
         fs::remove_dir_all(dir).ok();
     }
@@ -413,6 +452,27 @@ mod tests {
         assert!(cfg_off.active_webhook_url().is_none());
         fs::remove_dir_all(dir).ok();
     }
+    #[test]
+    fn webhook_format_accepts_discord_and_rejects_unknown() {
+        // Discord is opted in explicitly while the default remains generic.
+        let dir = temp_dir("webhook-format");
+        let base = minimal_json(&dir, "");
+        let discord = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            "\"log_file\": \"/tmp/x.jsonl\", \"webhook_format\": \"discord\"",
+        );
+        let cfg = Config::from_json(&discord).expect("discord format accepted");
+        assert_eq!(cfg.webhook_format, "discord");
+        assert_eq!(cfg.webhook_format_kind(), WebhookFormat::Discord);
+        let unknown = base.replace(
+            "\"log_file\": \"/tmp/rustwatch-test.jsonl\"",
+            "\"log_file\": \"/tmp/x.jsonl\", \"webhook_format\": \"slack\"",
+        );
+        let err = Config::from_json(&unknown).expect_err("unknown format rejected");
+        assert!(err.contains("webhook_format"));
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn rejects_hostless_webhook_and_invalid_headers() {
         // Hostless URLs and invalid header names/values are rejected without echoing secrets.
