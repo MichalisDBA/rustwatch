@@ -784,3 +784,123 @@ fn moved_out_children_release_kernel_watches_while_internal_rename_keeps_them() 
     drop(guard);
     fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn quiet_unresolved_child_move_expires_without_stopping_watcher() {
+    // Prepare a watched child tree plus an independent busy-scan watch.
+    let root = temp_dir("quiet-expiry");
+    let watched = root.join("watched");
+    fs::create_dir_all(watched.join("child")).expect("watched child");
+    let other = root.join("other");
+    fs::create_dir_all(&other).expect("other");
+    let log_path = root.join("events.jsonl");
+    let stderr_path = root.join("stderr.txt");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [
+            {{ "path": "{}", "recursive": true,
+               "match_extensions": ["php", "flag"],
+               "inspect_new_file_contents": true,
+               "watch_modifications": true,
+               "inspect_modified_file_contents": true }},
+            {{ "path": "{}", "match_extensions": ["flag"],
+               "inspect_new_file_contents": true }}
+          ],
+          "log_file": "{}"
+        }}"#,
+        watched.display(),
+        other.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("config");
+    let stderr = fs::File::create(&stderr_path).expect("stderr file");
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn");
+    let mut guard = ChildGuard(child);
+    wait_watches_ready(&watched, &log_path);
+    // Helper checks one logged event by type, path, and optional reason.
+    let has_event = |kind: &str, path: &Path, reason: Option<&str>| {
+        fs::read_to_string(&log_path)
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .any(|event| {
+                        event["event"] == kind
+                            && event["path"] == pstr(path)
+                            && reason.is_none_or(|wanted| {
+                                event["reasons"]
+                                    .as_array()
+                                    .map(|items| items.iter().any(|item| item == wanted))
+                                    .unwrap_or(false)
+                            })
+                    })
+            })
+            .unwrap_or(false)
+    };
+    // Start a large synchronous scan on the independent watch.
+    let work = root.join("batch.flag");
+    let mut payload = b"<?php ".to_vec();
+    payload.resize(4_000_000, b' ');
+    fs::write(&work, payload).expect("write batch");
+    let batch = other.join("batch.flag");
+    fs::rename(&work, &batch).expect("move batch in");
+    assert!(wait_until(Duration::from_secs(6), || {
+        has_event("filename_match", &batch, None)
+    }));
+    // Move the child through a vanished intermediate name out of the tree.
+    let src = watched.join("child");
+    let middle = watched.join("processing");
+    let archive = root.join("archive");
+    fs::write(src.join("archived.flag"), b"ordinary").expect("archived file");
+    fs::rename(&src, &middle).expect("first rename");
+    fs::rename(&middle, &archive).expect("move out");
+    // Wait until the independent batch scan completes and queued events drain.
+    assert!(wait_until(Duration::from_secs(8), || {
+        has_event("content_match", &batch, None)
+    }));
+    // Wait for the timed grace expiry without generating watched-tree traffic.
+    let started = Instant::now();
+    let mut invalidated = false;
+    while started.elapsed() < Duration::from_secs(7) {
+        if guard.0.try_wait().expect("check child").is_some() {
+            panic!("watcher exited during unresolved move grace period");
+        }
+        if has_event("coverage_lost", &src, Some("watch_invalidated")) {
+            invalidated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        invalidated,
+        "child invalidation was not logged before the quiet grace expired"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "grace expiry happened too early"
+    );
+    assert!(
+        guard.0.try_wait().expect("check child").is_none(),
+        "watcher exited after unresolved grace expiry"
+    );
+    // A later marker still produces filename and content events.
+    let later = watched.join("still-active.flag");
+    fs::write(&later, b"<?php ").expect("write later marker");
+    assert!(wait_until(Duration::from_secs(4), || {
+        has_event("filename_match", &later, None) && has_event("content_match", &later, None)
+    }));
+    assert!(guard.0.try_wait().expect("check child").is_none());
+    // Retired path produced no stale file alerts and timeout was exercised.
+    let log_text = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(!log_text.contains("archived.flag"));
+    let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(stderr_text.contains("unresolved directory move timed out"));
+    drop(guard);
+    fs::remove_dir_all(root).ok();
+}

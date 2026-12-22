@@ -69,6 +69,12 @@ struct FsEvent {
     name: Option<OsString>,
 }
 
+// Result of waiting for inotify readability or an unresolved deadline.
+enum WaitOutcome {
+    Readable,
+    TimedOut,
+}
+
 // Result of a bounded file read for content scanning.
 #[derive(Debug)]
 enum BoundedRead {
@@ -468,23 +474,39 @@ impl Watcher {
             let now = Instant::now();
             self.expire_unresolved(now);
             // Wake for unresolved deadlines while waiting for more events.
-            let events = if let Some(timeout_ms) = self.unresolved_timeout_ms(now) {
-                self.wait_for_events(timeout_ms)?;
-                self.inotify
-                    .read_events(&mut buffer)
-                    .map_err(|err| format!("inotify read failed: {err}"))?
-            } else {
-                self.inotify
-                    .read_events_blocking(&mut buffer)
-                    .map_err(|err| format!("inotify read failed: {err}"))?
-            };
-            for event in events {
-                let fs_event = FsEvent {
-                    wd_id: event.wd.get_watch_descriptor_id(),
-                    mask: event.mask,
-                    name: event.name.map(|name| name.to_os_string()),
+            if let Some(deadline) = self.unresolved_deadline() {
+                match self.wait_for_events(deadline)? {
+                    // Deadline elapsed without readiness; refresh clock before reading.
+                    WaitOutcome::TimedOut => continue,
+                    WaitOutcome::Readable => {}
+                }
+                let events = match self.inotify.read_events(&mut buffer) {
+                    Ok(events) => events,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Err(format!("inotify read failed: {err}")),
                 };
-                self.dispatch_event(fs_event)?;
+                for event in events {
+                    let fs_event = FsEvent {
+                        wd_id: event.wd.get_watch_descriptor_id(),
+                        mask: event.mask,
+                        name: event.name.map(|name| name.to_os_string()),
+                    };
+                    self.dispatch_event(fs_event)?;
+                }
+            } else {
+                let events = match self.inotify.read_events_blocking(&mut buffer) {
+                    Ok(events) => events,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Err(format!("inotify read failed: {err}")),
+                };
+                for event in events {
+                    let fs_event = FsEvent {
+                        wd_id: event.wd.get_watch_descriptor_id(),
+                        mask: event.mask,
+                        name: event.name.map(|name| name.to_os_string()),
+                    };
+                    self.dispatch_event(fs_event)?;
+                }
             }
         }
     }
@@ -519,26 +541,41 @@ impl Watcher {
         }
     }
 
-    // Milliseconds until the earliest unresolved move deadline.
-    fn unresolved_timeout_ms(&self, now: Instant) -> Option<i32> {
-        // Convert remaining grace time without overflowing poll timeouts.
-        let earliest = self.unresolved.values().min().copied()?;
-        let remaining = earliest.saturating_duration_since(now);
-        Some(remaining.as_millis().min(i32::MAX as u128) as i32)
+    // Earliest unresolved move deadline, if any.
+    fn unresolved_deadline(&self) -> Option<Instant> {
+        // Pick the closest deadline across unresolved directory targets.
+        self.unresolved.values().min().copied()
     }
 
-    // Poll the inotify descriptor with a bounded timeout.
-    fn wait_for_events(&mut self, timeout_ms: i32) -> Result<(), String> {
-        // Wait for readability or deadline; retry EINTR transparently.
+    // Poll the inotify descriptor until readable or deadline.
+    fn wait_for_events(&mut self, deadline: Instant) -> Result<WaitOutcome, String> {
+        // Recompute remaining time after EINTR so grace does not extend.
         let mut pollfd = libc::pollfd {
             fd: self.inotify.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = poll_timeout_ms(remaining);
+            pollfd.revents = 0;
             let result = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-            if result >= 0 {
-                return Ok(());
+            if result == 0 {
+                return Ok(WaitOutcome::TimedOut);
+            }
+            if result > 0 {
+                // Descriptor errors are fatal and reported explicitly.
+                let errors = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+                if pollfd.revents & errors != 0 {
+                    return Err(format!("inotify poll error: revents {:#x}", pollfd.revents));
+                }
+                if pollfd.revents & libc::POLLIN != 0 {
+                    return Ok(WaitOutcome::Readable);
+                }
+                return Err(format!(
+                    "inotify poll unexpected revents: {:#x}",
+                    pollfd.revents
+                ));
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1173,6 +1210,17 @@ impl Watcher {
     }
 }
 
+// Convert remaining wait time to poll milliseconds, rounding up.
+fn poll_timeout_ms(remaining: Duration) -> i32 {
+    // Positive sub-millisecond waits round up to avoid busy zero-timeout polls.
+    let millis = if remaining.is_zero() {
+        0
+    } else {
+        remaining.as_nanos().div_ceil(1_000_000)
+    };
+    millis.min(i32::MAX as u128) as i32
+}
+
 // Classify whether a watched path still refers to the registered directory.
 fn classify_target(target: &WatchTarget) -> TargetIdentity {
     // Distinguish missing paths, replaced directories, and lookup errors.
@@ -1272,7 +1320,11 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Monotonic suffix prevents collisions across parallel unit tests.
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
     // Create a unique temporary directory for read-limit tests.
     fn temp_dir(label: &str) -> PathBuf {
@@ -1280,8 +1332,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
+        let sequence = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rustwatch-watcher-{label}-{}-{nanos}",
+            "rustwatch-watcher-{label}-{}-{nanos}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("temp dir");
@@ -2346,6 +2399,38 @@ mod tests {
                 .iter()
                 .any(|t| t.rule_idx == 1 && t.dir == root_b))
             .unwrap_or(false));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn poll_timeout_rounds_positive_submillisecond_waits() {
+        // Zero stays nonblocking; positive partial milliseconds round up.
+        assert_eq!(poll_timeout_ms(Duration::ZERO), 0);
+        assert_eq!(poll_timeout_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_nanos(1_000_000)), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_millis(25)), 25);
+    }
+
+    #[test]
+    fn wait_for_events_reports_timeout_without_events() {
+        // An idle inotify descriptor returns TimedOut rather than WouldBlock.
+        let dir = temp_dir("poll-timeout");
+        let watched = dir.join("watched");
+        fs::create_dir_all(&watched).expect("watched");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{ "path": "{}", "match_extensions": ["flag"] }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let outcome = watcher
+            .wait_for_events(Instant::now() + Duration::from_millis(20))
+            .expect("poll timeout");
+        assert!(matches!(outcome, WaitOutcome::TimedOut));
         fs::remove_dir_all(dir).ok();
     }
 
