@@ -51,7 +51,8 @@ Unknown fields are rejected so typos are caught immediately.
 
       // Content scanners to run when content inspection is enabled.
       // Optional; defaults to ["php", "python", "shell"] when omitted or empty.
-      "scanners": ["php", "python", "shell"]
+      // Add "elf" explicitly to opt in to ELF signature alerts.
+      "scanners": ["php", "python", "shell", "elf"]
     }
   ],
 
@@ -141,7 +142,7 @@ Controls **content scanning of modified existing files**:
 | `watch[].inspect_new_file_contents` | boolean | No | `false` | Content-scan newly created files at initial close and moved-in files per policy matrix, regardless of extension |
 | `watch[].watch_modifications` | boolean | No | `false` | Emit events for in-place modifications of existing files |
 | `watch[].inspect_modified_file_contents` | boolean | No | `false` | Content-scan modified existing files; requires `watch_modifications: true` |
-| `watch[].scanners` | string[] | No | `["php", "python", "shell"]` when content scanning enabled | Content scanner names: `php`, `python`, `shell`; unknown names fail validation |
+| `watch[].scanners` | string[] | No | `["php", "python", "shell"]` when content scanning enabled | Content scanner names: `php`, `python`, `shell`, `elf` (ELF is opt-in); unknown names fail validation |
 | `log_file` | string | Yes | — | Append-only JSONL log path |
 | `webhook_enabled` | boolean | No | `true` | Enable/disable webhook delivery; `false` forces log-only mode |
 | `webhook_url` | string | No | — | Generic HTTP(S) webhook URL for JSON POST alerts |
@@ -164,7 +165,7 @@ Controls **content scanning of modified existing files**:
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell"]
+      "scanners": ["php", "python", "shell", "elf"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -205,7 +206,7 @@ Controls **content scanning of modified existing files**:
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell"]
+      "scanners": ["php", "python", "shell", "elf"]
     },
     {
       "path": "/path/to/static-assets",
@@ -239,7 +240,7 @@ Controls **content scanning of modified existing files**:
 
 ## Built-in content scanners
 
-All scanners run only when content inspection is enabled, read only files at most `max_scan_bytes`, and use static byte heuristics (no execution, no payload decoding, no external tools). Findings are prefixed with the scanner name, e.g. `php:php_open_tag`, `python:python_obfuscated`, `shell:dangerous_shell_token:dev_tcp`.
+All scanners run only when content inspection is enabled, read only files at most `max_scan_bytes`, and use static byte heuristics (no execution, no payload decoding, no external tools). Findings are prefixed with the scanner name, e.g. `php:php_open_tag`, `python:python_obfuscated`, `shell:dangerous_shell_token:dev_tcp`, `elf:binary_detected`. The default scanner list stays `php`, `python`, and `shell`; `elf` is opt-in.
 
 ### `php`
 
@@ -265,6 +266,12 @@ All scanners run only when content inspection is enabled, read only files at mos
 - Dangerous tokens: `curl`, `wget`, `chmod +x`, `crontab`, `authorized_keys`, `rm -rf`, `/etc/passwd`, `/etc/shadow`, `nohup`, `setsid`, `python -c`, `perl -e`, `ssh -R`, etc.
 - Obfuscation (`shell:shell_obfuscated`): base64/xxd decode pipes, `$IFS`, `printf` hex escapes + pipe, `eval` with command substitution.
 - Image magic + shell evidence → `shell:image_polyglot`.
+
+### `elf`
+
+- Optional opt-in scanner: files beginning with the ELF signature `7F 45 4C 46` emit one `elf:binary_detected` finding through the normal `content_match` event, with `magic: "elf"`.
+- Detection depends only on the inspected bytes, not filename, extension, architecture/class byte, or execute permission; it applies to executables, shared libraries, extensionless files, and ELF-prefixed content inside other names.
+- Signature match only: ELF object files, core dumps, or truncated headers can also match; it does not establish malicious intent or successful execution. File size limits and content-scan policy switches apply normally.
 
 ### Magic types
 

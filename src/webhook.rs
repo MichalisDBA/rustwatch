@@ -292,6 +292,27 @@ mod tests {
         assert!(long_content.chars().count() <= DISCORD_CONTENT_LIMIT);
         assert!(long_content.ends_with('…'));
 
+        // Generic and Discord formats both preserve an ELF reason.
+        let elf_event = new_event(
+            "content_match",
+            "/tmp/photo.jpg",
+            vec!["elf:binary_detected".into()],
+            Some(4),
+            None,
+            Some("elf".into()),
+        );
+        let elf_generic: serde_json::Value =
+            serde_json::from_str(&payload_for_format(WebhookFormat::Generic, &elf_event).unwrap())
+                .unwrap();
+        assert_eq!(elf_generic["reasons"][0], "elf:binary_detected");
+        let elf_discord: serde_json::Value =
+            serde_json::from_str(&payload_for_format(WebhookFormat::Discord, &elf_event).unwrap())
+                .unwrap();
+        assert!(elf_discord["content"]
+            .as_str()
+            .expect("content")
+            .contains("elf:binary_detected"));
+
         // Generic payload remains the unchanged raw event JSON.
         let generic = payload_for_format(WebhookFormat::Generic, &event).expect("generic json");
         let generic_parsed: serde_json::Value = serde_json::from_str(&generic).expect("parse");

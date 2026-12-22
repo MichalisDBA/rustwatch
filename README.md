@@ -5,7 +5,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.5.0`
+**Current version:** `0.5.1`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,14 +44,14 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.5.0
+# rustwatch 0.5.1
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.5.0-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.5.0-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.5.1-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.5.1-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -80,7 +80,7 @@ Example config (`config.example.json`):
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell"]
+      "scanners": ["php", "python", "shell", "elf"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -96,7 +96,7 @@ Example config (`config.example.json`):
 - `inspect_new_file_contents`: `false` = no content scan on initial close of newly created files (moved-in files are still scanned when `watch_modifications` + `inspect_modified_file_contents` are enabled); `true` = read and scan each newly created file once on initial close and moved-in file when the policy applies, regardless of extension, up to `max_scan_bytes`.
 - `watch_modifications`: `true` = watch close-after-write changes to existing files; matched filenames emit `file_modified`.
 - `inspect_modified_file_contents`: requires `watch_modifications: true`; when `true`, modified existing files are read and scanned once on close-write (up to `max_scan_bytes`).
-- `scanners` is optional; default is `["php", "python", "shell"]`.
+- `scanners` is optional; default is `["php", "python", "shell"]`. The optional `elf` scanner can be enabled explicitly to alert on files starting with the ELF signature (`elf:binary_detected`).
 - `webhook_enabled` (default `true`) can disable webhook delivery; `webhook_url` is optional and validated as a complete HTTP(S) URL; without a URL or with webhooks disabled, events go only to the JSONL log. Webhook delivery is best effort with a bounded 256-event queue; overflow drops webhook copies with a rate-limited warning while JSONL logging continues.
 - `webhook_headers` is optional custom header map for the webhook POST.
 - `webhook_format` is optional: `"generic"` (default) sends the raw event JSON; `"discord"` wraps the event in Discord's `content` payload format (truncated to 2000 characters, mentions disabled).

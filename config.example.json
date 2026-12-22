@@ -8,7 +8,7 @@
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell"]
+      "scanners": ["php", "python", "shell", "elf"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",

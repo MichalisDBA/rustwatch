@@ -28,17 +28,18 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF` (MOVE_SELF for root/subtree self-move detection) to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
 - **Bounded/resilient runtime**: content reads open once with `O_NOFOLLOW|O_NONBLOCK`, verify canonical root containment, check regular-file metadata, and read at most `max_scan_bytes + 1`; pending new-file state is keyed by directory descriptor and basename, capped/TTL-pruned with minute-bounded sweeps, existing-key handling, independent expiry summaries (`pending_entries_expired` once per nonempty sweep), and rejection/recovery summaries; unresolved file events are withheld until destination identity verifies and bounded (`deferred_events_dropped` on overflow); vanished intermediate directory destinations keep affected targets unresolved for a bounded 5-second grace interval while polls wake for deadlines; webhook queue is bounded (`sync_channel` + `try_send`) with full-queue recovery summaries and separate disconnect warnings; JSON parse errors report line/column/class only (no raw values); URL and headers validated at startup without echoing secrets.
 - **Coverage reporting**: directory renames rebase mapped watch paths; pending initial-close identity uses descriptor + basename and queued file events replay only after destination identity validation (no stale old-path alerts); rapid chained renames reconcile subsequent destinations by registered device/inode within the same rule and retire unresolved targets with a gap diagnostic after the grace interval; configured roots classify identity before removing mappings and exit with root-specific `coverage_lost` (`root_moved`, `root_lost`, or `root_lookup_failed`) on loss; moved-out child subtrees are retired as a unit via inode identity checks and kernel watches are removed after the last rule leaves (shared descriptors preserve other rules); unreadable dirs/entries/overflow emit `coverage_lost`. Populated incoming directories only generate future events (no subtree scan). Ancestor replacement above a root requires deployment restart verification.
-- **Built-in scanners**: `php`, `python`, and `shell` (default list when `scanners` is empty: `["php", "python", "shell"]`). All scan content regardless of file extension.
+- **Built-in scanners**: `php`, `python`, `shell`, and optional opt-in `elf` (default list when `scanners` is empty: `["php", "python", "shell"]`). All scan content regardless of file extension.
   - `php`: `<?php` followed by whitespace/EOF, plausible `<?=` short echo code (reject random binary `<?=` noise), PHAR/`__HALT_COMPILER` stub, PHP embedded in images (image magic + PHP evidence), dangerous PHP tokens/obfuscation chains (base64/gzinflate/rot13/hex/eval etc.).
   - `python`: Python shebangs, import/def/class/control syntax, Python-specific dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `pickle.loads`, `__import__`, etc.), and obfuscation chains (`base64.b64decode`/`bytes.fromhex`/`codecs.decode`/`marshal`/`chr(`/hex escapes combined with `eval`/`exec`/`compile`), plus image-polyglot evidence.
   - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
+  - `elf` (opt-in only): files starting with `7F 45 4C 46` emit one `elf:binary_detected` finding with `magic: "elf"` regardless of filename, extension, class byte, or execute permission; signature match only, not proof of intent or execution.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
 - **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.5.0** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.5.0. Log + webhook only.
-- **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, or invalid webhook URL.
+- **No short-tag `<?` scanning in v0.5.1** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.5.1. Log + webhook only.
+- **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, invalid webhook URL, or unknown `webhook_format`.
 
-## Config schema (v0.5.0)
+## Config schema (v0.5.1)
 
 ```json
 {
@@ -51,7 +52,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell"]
+      "scanners": ["php", "python", "shell", "elf"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -66,7 +67,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `recursive` defaults to `true`.
 - `match_extensions` are matched case-insensitively against suffix segments (leading dot ignored); the leading stem is skipped so `php.jpg` is not an extension match while `avatar.php.jpg` is.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines with related shell-specific syntax (JS `export`/functions/loops/minified assignments excluded; ambiguous method-shaped functions require related shell commands); Python weak imports require validated Python import grammar (Node/JS imports rejected), and weak obfuscation requires bounded Python builtin calls plus related chain evidence; mixed-language image findings keep scanner-qualified `image_polyglot` labels.
+- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`; `elf` must be selected explicitly. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines with related shell-specific syntax (JS `export`/functions/loops/minified assignments excluded; ambiguous method-shaped functions require related shell commands); Python weak imports require validated Python import grammar (Node/JS imports rejected), and weak obfuscation requires bounded Python builtin calls plus related chain evidence; mixed-language image findings keep scanner-qualified `image_polyglot` labels.
 - `webhook_enabled` defaults to `true`; set `false` to disable webhook delivery even if `webhook_url` is set (log-only).
 - `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
 - `webhook_url` (valid HTTP(S) URL with host), `webhook_headers` (valid HTTP token names/visible values), and `webhook_format` (`generic` or `discord`) are validated at startup; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only. Generic format sends raw event JSON; Discord format sends `content` bounded to 2000 characters with mentions disabled. Webhook delivery is best effort; a full 256-slot queue drops webhook copies with a rate-limited warning while JSONL logging continues.
@@ -115,6 +116,7 @@ src/webhook.rs       background webhook worker
 src/watcher.rs       inotify watcher loop
 src/scanner/mod.rs   Scanner trait, registry, context, findings
 src/scanner/magic.rs magic-byte sniffing + text/php fallback
+src/scanner/elf.rs   optional opt-in ELF signature scanner
 src/scanner/php.rs   built-in PHP/polyglot scanner
 src/scanner/python.rs built-in Python/polyglot scanner
 src/scanner/shell.rs built-in shell/polyglot scanner

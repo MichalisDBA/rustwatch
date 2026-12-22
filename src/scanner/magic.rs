@@ -55,7 +55,7 @@ pub fn sniff_signature(data: &[u8]) -> &'static str {
     if data.starts_with(b"%PDF") {
         return "pdf";
     }
-    if data.starts_with(&[0x7F, b'E', b'L', b'F']) {
+    if is_elf(data) {
         return "elf";
     }
     if data.starts_with(&[b'P', b'K', 0x03, 0x04]) {
@@ -63,6 +63,12 @@ pub fn sniff_signature(data: &[u8]) -> &'static str {
     }
     // Fallback for unknown or non-image binary formats.
     "unknown"
+}
+
+// Match the ELF signature at offset zero.
+pub(super) fn is_elf(data: &[u8]) -> bool {
+    // Accept the four-byte ELF magic regardless of class or architecture.
+    data.starts_with(b"\x7fELF")
 }
 
 // Validate ftyp box and brand before labeling a file as HEIC/HEIF.

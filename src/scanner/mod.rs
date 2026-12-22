@@ -1,5 +1,6 @@
 //! Content scanner trait, built-in registry, and scan helpers.
 
+pub mod elf;
 pub mod magic;
 pub mod php;
 pub mod python;
@@ -42,9 +43,12 @@ pub trait Scanner: Send + Sync {
 static PHP_SCANNER: php::PhpScanner = php::PhpScanner;
 static PYTHON_SCANNER: python::PythonScanner = python::PythonScanner;
 static SHELL_SCANNER: shell::ShellScanner = shell::ShellScanner;
-// Registry of all compiled scanners.
-static REGISTRY: [&'static dyn Scanner; 3] = [&PHP_SCANNER, &PYTHON_SCANNER, &SHELL_SCANNER];
-// Default scanner list when content inspection is enabled without explicit names.
+// ELF is available by explicit selection.
+static ELF_SCANNER: elf::ElfScanner = elf::ElfScanner;
+// Keep the existing order and append ELF.
+static REGISTRY: [&'static dyn Scanner; 4] =
+    [&PHP_SCANNER, &PYTHON_SCANNER, &SHELL_SCANNER, &ELF_SCANNER];
+// Default scanner list keeps ELF opt-in when content inspection is enabled.
 pub const DEFAULT_SCANNERS: &[&str] = &["php", "python", "shell"];
 
 // Return all registered scanner names.
@@ -123,17 +127,39 @@ mod tests {
 
     #[test]
     fn registry_lists_and_resolves_scanners() {
-        // Built-in registry exposes php, python, and shell and resolves defaults.
-        assert_eq!(list_scanners(), vec!["php", "python", "shell"]);
+        // Registry exposes all four scanners while defaults remain the original three.
+        assert_eq!(list_scanners(), vec!["php", "python", "shell", "elf"]);
         assert!(is_known("php"));
         assert!(is_known("python"));
         assert!(is_known("shell"));
+        assert!(is_known("elf"));
         assert!(!is_known("missing"));
         assert_eq!(default_scanner_names(), vec!["php", "python", "shell"]);
         let resolved = resolve(&[]).expect("default resolve");
         assert_eq!(resolved.len(), 3);
         assert_eq!(resolved[0].name(), "php");
+        let elf_only = resolve(&["elf".to_string()]).expect("elf resolve");
+        assert_eq!(elf_only.len(), 1);
+        assert_eq!(elf_only[0].name(), "elf");
         assert!(resolve(&["missing".to_string()]).is_err());
+    }
+
+    #[test]
+    fn elf_is_opt_in_and_combines_with_other_scanners() {
+        // Default resolution ignores ELF while explicit selection reports both reasons.
+        let ctx = FileContext {
+            path: std::path::PathBuf::from("/x/photo.jpg"),
+            size: 10,
+        };
+        let elf_only = b"\x7fELF";
+        assert!(scan_files(&[], &ctx, elf_only)
+            .expect("defaults")
+            .is_empty());
+        let data = b"\x7fELF<?php ";
+        let findings = scan_files(&["php".into(), "elf".into()], &ctx, data).expect("scan");
+        let labels: Vec<String> = findings.iter().map(Finding::label).collect();
+        assert!(labels.iter().any(|label| label == "php:php_open_tag"));
+        assert!(labels.iter().any(|label| label == "elf:binary_detected"));
     }
 
     #[test]

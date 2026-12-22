@@ -264,7 +264,7 @@ fn valid_header_value(value: &str) -> bool {
 }
 
 impl WatchRule {
-    // Resolve scanner names for this rule, defaulting to all built-in scanners when unspecified.
+    // Resolve scanner names for this rule, defaulting to php/python/shell when unspecified.
     pub fn effective_scanners(&self) -> Vec<String> {
         // Return empty when no content scanning is enabled.
         let scan_new = self.inspect_new_file_contents;
@@ -272,7 +272,7 @@ impl WatchRule {
         if !scan_new && !scan_modified {
             return Vec::new();
         }
-        // Use configured list, or the default built-in scanners.
+        // Use configured list, or the default php/python/shell list.
         if self.scanners.is_empty() {
             scanner::default_scanner_names()
         } else {

@@ -1,6 +1,8 @@
 //! End-to-end watcher test using a temporary directory and JSONL log.
 
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -902,5 +904,110 @@ fn quiet_unresolved_child_move_expires_without_stopping_watcher() {
     let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
     assert!(stderr_text.contains("unresolved directory move timed out"));
     drop(guard);
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn detects_elf_samples_with_optional_scanner_and_preserves_fields() {
+    // Prepare temporary watch root and ELF-opt-in config.
+    let root = temp_dir("elf-detect");
+    let watched = root.join("watched");
+    fs::create_dir_all(&watched).expect("watched dir");
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{
+            "path": "{}",
+            "recursive": true,
+            "match_extensions": ["php"],
+            "inspect_new_file_contents": true,
+            "scanners": ["php", "elf"]
+          }}],
+          "log_file": "{}",
+          "max_scan_bytes": 8388608
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("config");
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let guard = ChildGuard(child);
+    wait_watches_ready(&watched, &log_path);
+
+    // Create inert ELF fixtures with non-executable modes and several names.
+    let elf = b"\x7fELF";
+    let mut samples = Vec::new();
+    for name in ["photo.jpg", "library.so", "report"] {
+        let path = watched.join(name);
+        fs::write(&path, elf).expect("write elf");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        samples.push(path);
+    }
+    let ordinary = watched.join("ordinary.so");
+    fs::write(&ordinary, b"ordinary text").expect("write ordinary");
+    let mixed = watched.join("mixed.php");
+    fs::write(&mixed, b"\x7fELF<?php ").expect("write mixed");
+
+    // Wait for all expected content events to arrive.
+    assert!(wait_until(Duration::from_secs(5), || {
+        let events = fs::read_to_string(&log_path)
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let has = |path: &Path| {
+            events
+                .iter()
+                .any(|event| event["event"] == "content_match" && event["path"] == pstr(path))
+        };
+        samples.iter().all(|path| has(path)) && has(&mixed) && !has(&ordinary)
+    }));
+    thread::sleep(Duration::from_millis(100));
+    drop(guard);
+
+    // Parse events and verify ELF reasons, magic, size, digest, and mode independence.
+    let text = fs::read_to_string(&log_path).unwrap_or_default();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid json"))
+        .collect();
+    let digest = Sha256::digest(elf)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    for path in &samples {
+        let hits: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|event| event["event"] == "content_match" && event["path"] == pstr(path))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0]["reasons"],
+            serde_json::json!(["elf:binary_detected"])
+        );
+        assert_eq!(hits[0]["magic"], "elf");
+        assert_eq!(hits[0]["size"], 4);
+        assert_eq!(hits[0]["sha256"], digest);
+    }
+    assert!(!events
+        .iter()
+        .any(|event| event["path"] == pstr(&ordinary) && event["event"] == "content_match"));
+    let mixed_hits: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["event"] == "content_match" && event["path"] == pstr(&mixed))
+        .collect();
+    assert_eq!(mixed_hits.len(), 1);
+    let reasons = mixed_hits[0]["reasons"].as_array().expect("reasons");
+    assert!(reasons.iter().any(|reason| reason == "php:php_open_tag"));
+    assert!(reasons.iter().any(|reason| reason == "elf:binary_detected"));
     fs::remove_dir_all(root).ok();
 }
