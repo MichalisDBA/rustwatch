@@ -41,6 +41,50 @@ fn stop_child(mut child: Child) {
     let _ = child.wait();
 }
 
+// Ensure a spawned watcher is stopped even when an assertion fails.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    // Terminate and reap the watcher process on scope exit.
+    fn drop(&mut self) {
+        // Ignore errors when the process already exited.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+// Count active inotify watches reported for a child process.
+fn inotify_watch_count(pid: u32) -> usize {
+    // Sum inotify watch lines across all fdinfo files of the process.
+    let mut total = 0;
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        if let Ok(text) = fs::read_to_string(entry.path()) {
+            total += text
+                .lines()
+                .filter(|line| line.starts_with("inotify wd:"))
+                .count();
+        }
+    }
+    total
+}
+
+// Wait until a marker path appears in the JSONL log.
+fn wait_for_path_in_log(log_path: &Path, marker: &Path) {
+    // Match the marker path string in at least one logged line.
+    let marker_str = pstr(marker);
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            fs::read_to_string(log_path)
+                .map(|text| text.contains(&marker_str))
+                .unwrap_or(false)
+        }),
+        "marker event not logged"
+    );
+}
+
 // Path string helper for assertions.
 fn pstr(path: &Path) -> String {
     path.to_string_lossy().to_string()
@@ -674,5 +718,69 @@ fn replaced_root_exits_with_coverage_diagnostic() {
         "watcher must exit non-zero"
     );
     assert!(text.contains("coverage_lost") && text.contains("root_moved"));
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn moved_out_children_release_kernel_watches_while_internal_rename_keeps_them() {
+    // Build a watched tree with 12 children and one nested directory each.
+    let root = temp_dir("watch-count");
+    let watched = root.join("watched");
+    for index in 0..12 {
+        fs::create_dir_all(watched.join(format!("child{index}")).join("nested"))
+            .expect("child dirs");
+    }
+    let log_path = root.join("events.jsonl");
+    let config_path = root.join("config.json");
+    let config = format!(
+        r#"{{
+          "watch": [{{
+            "path": "{}",
+            "recursive": true,
+            "match_extensions": ["php", "flag"],
+            "inspect_new_file_contents": true
+          }}],
+          "log_file": "{}"
+        }}"#,
+        watched.display(),
+        log_path.display()
+    );
+    fs::write(&config_path, config).expect("config");
+    let child = Command::new(env!("CARGO_BIN_EXE_rustwatch"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let guard = ChildGuard(child);
+    wait_watches_ready(&watched, &log_path);
+
+    // Root plus 12 children plus 12 nested directories.
+    assert_eq!(inotify_watch_count(guard.0.id()), 25);
+
+    // Internal rename keeps all 25 watches active under the new path.
+    fs::rename(watched.join("child0"), watched.join("renamed0")).expect("internal rename");
+    let marker = watched.join(format!("internal-{}.flag", std::process::id()));
+    fs::write(&marker, b"").expect("marker");
+    wait_for_path_in_log(&log_path, &marker);
+    assert_eq!(inotify_watch_count(guard.0.id()), 25);
+
+    // Moving all top-level trees out leaves only the root watch.
+    let outside = root.join("outside");
+    fs::create_dir(&outside).expect("outside");
+    for index in 0..12 {
+        let name = if index == 0 {
+            "renamed0".to_string()
+        } else {
+            format!("child{index}")
+        };
+        fs::rename(watched.join(&name), outside.join(&name)).expect("move out");
+    }
+    let marker = watched.join(format!("moved-{}.flag", std::process::id()));
+    fs::write(&marker, b"").expect("marker");
+    wait_for_path_in_log(&log_path, &marker);
+    assert_eq!(inotify_watch_count(guard.0.id()), 1);
+    drop(guard);
     fs::remove_dir_all(root).ok();
 }

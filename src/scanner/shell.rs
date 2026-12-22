@@ -243,6 +243,7 @@ impl Scanner for ShellScanner {
 fn collect_weak_evidence(data: &[u8]) -> WeakEvidence {
     // Accumulate shell syntax only on plausible text lines.
     let mut ev = WeakEvidence::default();
+    let mut ambiguous_function = false;
     for raw_line in data.split(|b| *b == b'\n') {
         let line = util::trim_ascii_start(raw_line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -258,50 +259,28 @@ fn collect_weak_evidence(data: &[u8]) -> WeakEvidence {
             ev.has_if = true;
             shell_context = true;
         }
-        if (line.starts_with(b"for ")
-            && (util::contains(line, b" in ") || util::contains(line, b" do")))
-            || line.starts_with(b"while ")
-            || line.starts_with(b"until ")
-        {
+        if is_shell_loop_line(line) {
             ev.has_loop = true;
             shell_context = true;
         }
         if is_shell_function_line(line) {
-            ev.has_function = true;
-            shell_context = true;
+            // `function name {` is unambiguous; `name() {` needs related evidence.
+            if line.starts_with(b"function ") {
+                ev.has_function = true;
+                shell_context = true;
+            } else {
+                ambiguous_function = true;
+            }
         }
-        if is_shell_export(line)
-            || line.starts_with(b"local ")
-            || line.starts_with(b"readonly ")
-            || line.starts_with(b"declare ")
-        {
+        if is_shell_export(line) || is_shell_declaration_line(line) {
             ev.has_var = true;
             shell_context = true;
         }
-        if line.starts_with(b"set -")
-            || line.starts_with(b"trap ")
-            || line.starts_with(b"source ")
-            || line.starts_with(b"exit ")
-            || line == b"fi"
-            || line == b"then"
-            || line.starts_with(b"then ")
-            || line == b"else"
-            || line.starts_with(b"else ")
-            || line == b"done"
-            || line == b"esac"
-        {
+        if is_shell_control_line(line) {
             ev.has_control = true;
             shell_context = true;
         }
-        // Variable assignments and command lines provide shell context.
-        if is_var_assignment(line) {
-            ev.has_var = true;
-            shell_context = true;
-        }
-        if COMMAND_PREFIXES
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        {
+        if starts_shell_command(line) {
             ev.command_lines = ev.command_lines.saturating_add(1);
             shell_context = true;
         }
@@ -310,13 +289,7 @@ fn collect_weak_evidence(data: &[u8]) -> WeakEvidence {
             if line.windows(2).any(|w| w == b"$(") || line.contains(&b'`') {
                 ev.has_substitution = true;
             }
-            if util::contains(line, b"2>&1")
-                || util::contains(line, b">/dev/null")
-                || util::contains(line, b">&")
-                || util::contains(line, b">>")
-                || line.contains(&b'>')
-                || line.contains(&b'<')
-            {
+            if has_shell_redirect(line) {
                 ev.has_redirect = true;
             }
             if line.contains(&b'|')
@@ -329,7 +302,145 @@ fn collect_weak_evidence(data: &[u8]) -> WeakEvidence {
             }
         }
     }
+    // Ambiguous method-shaped functions count only with related shell syntax.
+    if ambiguous_function
+        && (ev.command_lines > 0 || ev.has_if || ev.has_loop || ev.has_control || ev.has_var)
+    {
+        ev.has_function = true;
+    }
     ev
+}
+
+// Check shell loop syntax while rejecting JavaScript `for (...)`/`while (...)`.
+fn is_shell_loop_line(line: &[u8]) -> bool {
+    // Shell for loops bind a valid variable name outside parentheses.
+    if let Some(rest) = line.strip_prefix(b"for ") {
+        let rest = util::trim_ascii_start_text(rest);
+        if !rest.starts_with(b"(") {
+            let var = rest
+                .split(|byte| byte.is_ascii_whitespace() || *byte == b';')
+                .next()
+                .unwrap_or(rest);
+            if valid_shell_ident(var)
+                && (util::contains(line, b" in ")
+                    || util::contains(line, b" do")
+                    || line.ends_with(b"do"))
+            {
+                return true;
+            }
+        }
+    }
+    // Shell while/until conditions exclude JavaScript parenthesized statements.
+    for keyword in [b"while ".as_slice(), b"until ".as_slice()] {
+        if let Some(rest) = line.strip_prefix(keyword) {
+            let rest = util::trim_ascii_start_text(rest);
+            if !rest.starts_with(b"(") || rest.starts_with(b"((") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Check shell declaration keywords followed by a shell token.
+fn is_shell_declaration_line(line: &[u8]) -> bool {
+    // Local declarations must not look like JavaScript assignments.
+    for prefix in [b"local ".as_slice(), b"readonly ", b"declare "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let rest = util::trim_ascii_start_text(rest);
+            if !rest.is_empty()
+                && !rest.starts_with(b"=")
+                && !rest.starts_with(b"(")
+                && !rest.starts_with(b"{")
+                && !util::contains(rest, b"=>")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Check shell control keywords while rejecting JavaScript assignment lines.
+fn is_shell_control_line(line: &[u8]) -> bool {
+    // Standalone shell block keywords are unambiguous.
+    if matches!(line, b"fi" | b"then" | b"else" | b"done" | b"esac") {
+        return true;
+    }
+    // Keyword-prefixed statements require a non-assignment remainder.
+    for prefix in [
+        b"set -".as_slice(),
+        b"trap ",
+        b"source ",
+        b"exit ",
+        b"then ",
+        b"else ",
+    ] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let rest = util::trim_ascii_start_text(rest);
+            if !rest.is_empty()
+                && !rest.starts_with(b"=")
+                && !rest.starts_with(b"{")
+                && !util::contains(rest, b"=>")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Check whether a line starts with a plausible shell command prefix.
+fn starts_shell_command(line: &[u8]) -> bool {
+    // Require keyword boundary and reject JavaScript assignment/arrow tails.
+    for prefix in COMMAND_PREFIXES {
+        let Some(rest) = line.strip_prefix(*prefix) else {
+            continue;
+        };
+        if !prefix.ends_with(b" ") {
+            let Some(next) = line.get(prefix.len()).copied() else {
+                return true;
+            };
+            if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'$' | b'.' | b'=') {
+                continue;
+            }
+        }
+        let rest = util::trim_ascii_start_text(rest);
+        if rest.starts_with(b"=")
+            || rest.starts_with(b"(")
+            || rest.starts_with(b"{")
+            || util::contains(rest, b"=>")
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+// Check for shell-style redirection tokens rather than JS comparisons.
+fn has_shell_redirect(line: &[u8]) -> bool {
+    // Common compound redirection forms are shell-specific.
+    if util::contains(line, b"2>&1")
+        || util::contains(line, b">&")
+        || util::contains(line, b">>")
+        || util::contains(line, b">/dev/null")
+    {
+        return true;
+    }
+    // Single redirections require a shell-like following token.
+    for (index, byte) in line.iter().enumerate() {
+        if matches!(*byte, b'<' | b'>') {
+            if let Some(next) = line.get(index + 1) {
+                if next.is_ascii_whitespace()
+                    || matches!(*next, b'/' | b'$' | b'"' | b'\'' | b'&' | b'|')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // Return true when a line contains only printable ASCII and whitespace.
@@ -405,15 +516,19 @@ fn has_text_line_pattern(data: &[u8], patterns: &[&[u8]]) -> bool {
     false
 }
 
-// Detect shell function syntax while ignoring JavaScript `function name() {`.
+// Detect shell function syntax while ignoring JavaScript method/function forms.
 fn is_shell_function_line(line: &[u8]) -> bool {
+    // Reject semicolon-terminated inline bodies common in JavaScript.
+    if line.contains(&b';') || util::contains(line, b"=>") {
+        return false;
+    }
     // `function name {` without parentheses is shell syntax.
     if line.starts_with(b"function ") {
-        return !line.contains(&b'(');
+        return !line.contains(&b'(') && line.ends_with(b"{");
     }
-    // `name() {` with a valid shell identifier prefix.
+    // `name() {` with a valid shell identifier prefix and shell-only line end.
     if let Some(pos) = util::find(line, b"() {") {
-        return valid_shell_ident(&line[..pos]);
+        return pos + 4 == line.len() && valid_shell_ident(&line[..pos]);
     }
     false
 }
@@ -464,20 +579,6 @@ fn valid_shell_ident(bytes: &[u8]) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-}
-
-// Detect a shell variable assignment line such as `FOO=bar`.
-fn is_var_assignment(line: &[u8]) -> bool {
-    // Find the equals sign and validate the variable name before it.
-    let Some(eq) = line.iter().position(|&b| b == b'=') else {
-        return false;
-    };
-    if eq == 0 {
-        return false;
-    }
-    let name = &line[..eq];
-    (name[0].is_ascii_alphabetic() || name[0] == b'_')
-        && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 #[cfg(test)]
@@ -578,6 +679,26 @@ mod tests {
         let mut png_noise = b"\x89PNG\r\n\x1a\n".to_vec();
         png_noise.extend_from_slice(b"\x60bad`bytes>&>>$(more\xff");
         assert!(scan(&png_noise).is_empty());
+        // Minified assignments, comparisons and JS methods are not shell code.
+        assert!(scan(
+            b"class Widget {\n  init() {\n    i=0;\n    while (i < this.length) { i++; }\n  }\n}\n"
+        )
+        .is_empty());
+        assert!(scan(
+            b"var re=/([^=?#&]+)=?([^&]*)/g;while ((m=re.exec(input))!==null){result[m[1]]=m[2];}\n"
+        )
+        .is_empty());
+        assert!(scan(
+            b"!function(e){for(var k in e){if(e[k])return e[k];}return null;}(window);\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn function_script_without_shebang_needs_related_commands() {
+        // Indented functions with multiple commands still detect shell code.
+        let codes = scan(b"main() {\n  echo hello\n  cp a b\n}\n");
+        assert!(codes.contains(&"shell_code".to_string()));
     }
 
     #[test]

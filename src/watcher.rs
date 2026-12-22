@@ -2,7 +2,8 @@
 
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -25,6 +26,8 @@ const PENDING_MAX_ENTRIES: usize = 50_000;
 const PENDING_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 // Re-warn about pending capacity at most once per minute.
 const PENDING_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+// Bound unresolved events buffered while a directory rename is resolved.
+const DEFERRED_MAX_EVENTS: usize = 4096;
 
 // One watched directory mapped to its owning rule and identity.
 #[derive(Debug, Clone)]
@@ -33,6 +36,34 @@ struct WatchTarget {
     rule_idx: usize,
     dev: u64,
     ino: u64,
+}
+
+// Kernel descriptor and all rule targets sharing the watched directory.
+struct WatchEntry {
+    wd: WatchDescriptor,
+    targets: Vec<WatchTarget>,
+}
+
+// Verified filesystem identity for one watched path.
+#[derive(Debug, Clone)]
+enum TargetIdentity {
+    Same,
+    Replaced,
+    Missing,
+    LookupError(String),
+}
+
+// A named file event waiting for its directory path to be verified or retired.
+struct DeferredEvent {
+    mask: EventMask,
+    name: OsString,
+}
+
+// Platform-neutral view of one inotify event for dispatch and unit tests.
+struct FsEvent {
+    wd_id: i32,
+    mask: EventMask,
+    name: Option<OsString>,
 }
 
 // Result of a bounded file read for content scanning.
@@ -51,9 +82,18 @@ enum TrackOutcome {
     Rejected { should_warn: bool },
 }
 
+// Tracking result keeps expiry count independent from insertion outcome.
+struct TrackResult {
+    outcome: TrackOutcome,
+    expired: u64,
+}
+
+// Pending new-file key uses directory descriptor and basename to survive renames.
+type PendingKey = (usize, i32, OsString);
+
 // Bounded, time-pruned pending new-file tracker.
 struct PendingFiles {
-    entries: HashMap<(usize, PathBuf), Instant>,
+    entries: HashMap<PendingKey, Instant>,
     max_entries: usize,
     max_age: Duration,
     prune_interval: Duration,
@@ -93,22 +133,31 @@ impl PendingFiles {
         }
     }
 
-    // Track a path; existing keys are handled before capacity rejection.
-    fn track(&mut self, key: (usize, PathBuf), now: Instant) -> TrackOutcome {
+    // Track a descriptor/name key and report expired entries from any sweep.
+    fn track(&mut self, key: PendingKey, now: Instant) -> TrackResult {
+        // Sweep expired entries only at the configured interval.
+        let mut expired = 0u64;
+        if now.duration_since(self.last_prune) >= self.prune_interval {
+            let before = self.entries.len();
+            self.entries
+                .retain(|_, seen| now.duration_since(*seen) < self.max_age);
+            expired = (before - self.entries.len()) as u64;
+            self.last_prune = now;
+        }
         // Existing keys stay tracked without consuming capacity.
         if let Some(seen) = self.entries.get_mut(&key) {
             if now.duration_since(*seen) < self.max_age {
-                return TrackOutcome::Existing;
+                return TrackResult {
+                    outcome: TrackOutcome::Existing,
+                    expired,
+                };
             }
             // Expired existing key is refreshed explicitly.
             *seen = now;
-            return TrackOutcome::Existing;
-        }
-        // Sweep expired entries only at the configured interval.
-        if now.duration_since(self.last_prune) >= self.prune_interval {
-            self.entries
-                .retain(|_, seen| now.duration_since(*seen) < self.max_age);
-            self.last_prune = now;
+            return TrackResult {
+                outcome: TrackOutcome::Existing,
+                expired,
+            };
         }
         // Capacity rejection counts entries and rate-limits warnings.
         if self.entries.len() >= self.max_entries {
@@ -120,7 +169,10 @@ impl PendingFiles {
             if should_warn {
                 self.last_warning = Some(now);
             }
-            return TrackOutcome::Rejected { should_warn };
+            return TrackResult {
+                outcome: TrackOutcome::Rejected { should_warn },
+                expired,
+            };
         }
         // Insert new key and report any rejected count recovery summary.
         self.entries.insert(key, now);
@@ -131,12 +183,15 @@ impl PendingFiles {
         } else {
             None
         };
-        TrackOutcome::Tracked { recovered }
+        TrackResult {
+            outcome: TrackOutcome::Tracked { recovered },
+            expired,
+        }
     }
 
     // Remove a pending key, returning its start time.
-    fn remove(&mut self, key: &(usize, PathBuf)) -> Option<Instant> {
-        // Remove exact rule/path entry.
+    fn remove(&mut self, key: &PendingKey) -> Option<Instant> {
+        // Remove exact descriptor/name entry.
         self.entries.remove(key)
     }
 
@@ -146,42 +201,17 @@ impl PendingFiles {
         self.entries.clear();
     }
 
-    // Remove pending entries beneath a lost/moved directory for one rule.
-    fn clear_under(&mut self, rule_idx: usize, dir: &Path) {
-        // Retain only entries outside the invalidated subtree.
+    // Clear pending entries belonging to one descriptor for one rule.
+    fn clear_for_wd(&mut self, rule_idx: usize, wd_id: i32) {
+        // Remove keys tied to the retired directory watch.
         self.entries
-            .retain(|(idx, path), _| !(*idx == rule_idx && path.starts_with(dir)));
+            .retain(|(idx, wd, _), _| !(*idx == rule_idx && *wd == wd_id));
     }
 
-    // Rebase pending paths when a watched parent directory is renamed.
-    fn rebase(&mut self, old_dir: &Path, new_dir: &Path, rule_idx: usize) {
-        // Collect rebased entries while preserving start times.
-        let mut rebased = Vec::new();
-        self.entries.retain(|(idx, path), seen| {
-            if *idx == rule_idx {
-                if let Ok(rel) = path.strip_prefix(old_dir) {
-                    let new_path = if rel.as_os_str().is_empty() {
-                        new_dir.to_path_buf()
-                    } else {
-                        new_dir.join(rel)
-                    };
-                    rebased.push(((rule_idx, new_path), *seen));
-                    return false;
-                }
-            }
-            true
-        });
-        // Merge collisions by keeping the earliest start time.
-        for (key, seen) in rebased {
-            self.entries
-                .entry(key)
-                .and_modify(|existing| {
-                    if seen < *existing {
-                        *existing = seen;
-                    }
-                })
-                .or_insert(seen);
-        }
+    // Clear all pending entries for one rule after configured root loss.
+    fn clear_rule(&mut self, rule_idx: usize) {
+        // Drop every pending creation owned by the lost rule.
+        self.entries.retain(|(idx, _, _), _| *idx != rule_idx);
     }
 }
 
@@ -191,7 +221,10 @@ pub struct Watcher {
     logger: Logger,
     alerts: AlertSender,
     inotify: Inotify,
-    targets: HashMap<WatchDescriptor, Vec<WatchTarget>>,
+    targets: HashMap<i32, WatchEntry>,
+    deferred: HashMap<(i32, usize), VecDeque<DeferredEvent>>,
+    deferred_count: usize,
+    deferred_overflow_reported: bool,
     matchers: Vec<PathMatcher>,
     scanners: Vec<Vec<&'static dyn Scanner>>,
     canonical_roots: Vec<PathBuf>,
@@ -236,6 +269,9 @@ impl Watcher {
             alerts,
             inotify,
             targets: HashMap::new(),
+            deferred: HashMap::new(),
+            deferred_count: 0,
+            deferred_overflow_reported: false,
             matchers,
             scanners,
             canonical_roots,
@@ -316,7 +352,7 @@ impl Watcher {
 
     // Add one inotify watch and keep one current path per rule/descriptor.
     fn add_dir_watch(&mut self, dir: &Path, rule_idx: usize) -> Result<(), String> {
-        // Watch file events plus root self-move detection.
+        // Watch file events plus self-move detection.
         let mask =
             WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::CLOSE_WRITE | WatchMask::MOVE_SELF;
         let wd = self
@@ -326,41 +362,59 @@ impl Watcher {
             .map_err(|err| format!("watch {}: {err}", dir.display()))?;
         // Capture directory identity to reject stale moved-out events.
         let meta = fs::metadata(dir).map_err(|err| format!("metadata {}: {err}", dir.display()))?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "watch target is not a directory: {}",
+                dir.display()
+            ));
+        }
         let dev = meta.dev();
         let ino = meta.ino();
-        // Rebase stale paths/pending keys if this descriptor was mapped for this rule.
-        let previous = self
-            .targets
-            .get(&wd)
-            .and_then(|targets| targets.iter().find(|t| t.rule_idx == rule_idx))
-            .map(|target| target.dir.clone());
-        if let Some(old_dir) = previous {
-            if old_dir != dir {
-                self.rebase_watch_paths(&old_dir, dir, rule_idx);
+        let wd_id = wd.get_watch_descriptor_id();
+        // Rebase this rule's paths only when the descriptor kept the same inode.
+        let previous = self.targets.get(&wd_id).and_then(|entry| {
+            entry
+                .targets
+                .iter()
+                .find(|target| target.rule_idx == rule_idx)
+                .cloned()
+        });
+        if let Some(old_target) = &previous {
+            if old_target.dir != dir && old_target.dev == dev && old_target.ino == ino {
+                self.rebase_watch_paths(&old_target.dir, dir, rule_idx);
             }
         }
         // Replace the rule's target on this descriptor or append a new rule.
-        let targets = self.targets.entry(wd).or_default();
-        if let Some(existing) = targets.iter_mut().find(|t| t.rule_idx == rule_idx) {
+        let entry = self.targets.entry(wd_id).or_insert_with(|| WatchEntry {
+            wd: wd.clone(),
+            targets: Vec::new(),
+        });
+        if let Some(existing) = entry
+            .targets
+            .iter_mut()
+            .find(|target| target.rule_idx == rule_idx)
+        {
             existing.dir = dir.to_path_buf();
             existing.dev = dev;
             existing.ino = ino;
         } else {
-            targets.push(WatchTarget {
+            entry.targets.push(WatchTarget {
                 dir: dir.to_path_buf(),
                 rule_idx,
                 dev,
                 ino,
             });
         }
+        // Replay withheld events once the destination path is verified.
+        self.replay_deferred(wd_id, rule_idx);
         Ok(())
     }
 
-    // Rewrite mapped paths and pending keys after a watched directory rename.
+    // Rewrite mapped paths after a watched directory rename.
     fn rebase_watch_paths(&mut self, old_dir: &Path, new_dir: &Path, rule_idx: usize) {
         // Update every rule target beneath the renamed directory.
-        for targets in self.targets.values_mut() {
-            for target in targets.iter_mut() {
+        for entry in self.targets.values_mut() {
+            for target in entry.targets.iter_mut() {
                 if target.rule_idx != rule_idx {
                     continue;
                 }
@@ -373,8 +427,6 @@ impl Watcher {
                 }
             }
         }
-        // Keep pending create keys aligned with rebased directory paths.
-        self.pending.rebase(old_dir, new_dir, rule_idx);
     }
 
     // Blocking event loop: read inotify events and dispatch them.
@@ -388,108 +440,411 @@ impl Watcher {
                 .read_events_blocking(&mut buffer)
                 .map_err(|err| format!("inotify read failed: {err}"))?;
             for event in events {
-                // Self-move on a configured root means path identity was lost.
-                if event.mask.contains(EventMask::MOVE_SELF) {
-                    let targets = self.targets.get(&event.wd).cloned().unwrap_or_default();
-                    if let Some(root) = targets
-                        .iter()
-                        .find(|t| self.config.watch[t.rule_idx].path == t.dir)
-                    {
-                        let path = root.dir.clone();
-                        let rule_idx = root.rule_idx;
-                        self.pending.clear_under(rule_idx, &path);
-                        self.emit_coverage_lost(&path, "root_moved");
-                        return Err(format!("watched root moved: {}", path.display()));
-                    }
-                    continue;
-                }
-                // Overflow means missed events; warn and clear pending state.
-                if event.mask.contains(EventMask::Q_OVERFLOW) {
-                    self.pending.clear();
-                    eprintln!("rustwatch: inotify queue overflow; events may be missed");
-                    self.emit_coverage_lost(Path::new(""), "inotify_queue_overflow");
-                    continue;
-                }
-                // Invalidated watches require a visible state update.
-                if event.mask.contains(EventMask::IGNORED) {
-                    let lost = self.targets.remove(&event.wd).unwrap_or_default();
-                    // A lost configured root is a fatal coverage failure.
-                    if let Some(root_lost) = lost
-                        .iter()
-                        .find(|t| self.config.watch[t.rule_idx].path == t.dir)
-                    {
-                        let path = root_lost.dir.clone();
-                        let rule_idx = root_lost.rule_idx;
-                        self.pending.clear_under(rule_idx, &path);
-                        self.emit_coverage_lost(&path, "root_lost");
-                        return Err(format!("watched root lost: {}", path.display()));
-                    }
-                    // Subdirectory loss is reported and stale pending state cleared.
-                    for target in lost {
-                        self.pending.clear_under(target.rule_idx, &target.dir);
-                        self.emit_coverage_lost(&target.dir, "watch_invalidated");
-                    }
-                    continue;
-                }
-                // Directory watch events always carry a name here.
-                let Some(name) = event.name else {
-                    continue;
+                let fs_event = FsEvent {
+                    wd_id: event.wd.get_watch_descriptor_id(),
+                    mask: event.mask,
+                    name: event.name.map(|name| name.to_os_string()),
                 };
-                // Clone matching targets to release the map borrow.
-                let targets = self.targets.get(&event.wd).cloned().unwrap_or_default();
-                if targets.is_empty() {
-                    continue;
-                }
-                // Process the event for every rule watching this directory.
-                for target in targets {
-                    // Verify directory identity before attributing an event.
-                    if !target_is_current(&target) {
-                        self.retire_target(&event.wd, &target);
-                        continue;
-                    }
-                    let path = target.dir.join(name);
-                    // New directories are watched recursively when configured.
-                    if event.mask.contains(EventMask::ISDIR) {
-                        let is_new_dir = event.mask.contains(EventMask::CREATE)
-                            || event.mask.contains(EventMask::MOVED_TO);
-                        let recursive = self.config.watch[target.rule_idx].recursive;
-                        if is_new_dir && recursive {
-                            if let Err(err) = self.add_tree(&path, target.rule_idx, true) {
-                                eprintln!(
-                                    "rustwatch: cannot watch new dir {}: {err}",
-                                    path.display()
-                                );
-                                self.emit_coverage_lost(&path, "directory_watch_failed");
-                            }
-                        }
-                        continue;
-                    }
-                    // Handle regular file events for this rule.
-                    self.handle_file_event(path, target.rule_idx, event.mask);
-                }
+                self.dispatch_event(fs_event)?;
             }
         }
     }
 
-    // Retire a rule target whose directory identity no longer matches.
-    fn retire_target(&mut self, wd: &WatchDescriptor, target: &WatchTarget) {
-        // Remove only this rule from the descriptor; keep other rules intact.
-        let mut remove_wd = false;
-        if let Some(targets) = self.targets.get_mut(wd) {
-            targets.retain(|t| t.rule_idx != target.rule_idx);
-            remove_wd = targets.is_empty();
+    // Dispatch one inotify event while preserving verified directory identity.
+    fn dispatch_event(&mut self, event: FsEvent) -> Result<(), String> {
+        // Overflow means events may be missing; reset unresolved state visibly.
+        if event.mask.contains(EventMask::Q_OVERFLOW) {
+            self.pending.clear();
+            self.clear_all_deferred();
+            eprintln!("rustwatch: inotify queue overflow; events may be missed");
+            self.emit_coverage_lost(Path::new(""), "inotify_queue_overflow");
+            return Ok(());
         }
-        if remove_wd {
-            self.targets.remove(wd);
-            let _ = self.inotify.watches().remove(wd.clone());
+        // Self-move requires resolving in-tree moves before retiring a child.
+        if event.mask.contains(EventMask::MOVE_SELF) {
+            return self.handle_move_self(event.wd_id);
         }
-        // Clear stale pending state and report loss of this subtree.
-        self.pending.clear_under(target.rule_idx, &target.dir);
-        self.emit_coverage_lost(&target.dir, "watch_invalidated");
+        // Invalidated watches require a visible state update.
+        if event.mask.contains(EventMask::IGNORED) {
+            return self.handle_ignored(event.wd_id);
+        }
+        // Named directory entry events carry the entry name.
+        let Some(name) = event.name else {
+            return Ok(());
+        };
+        self.handle_named_event(event.wd_id, event.mask, name)
+    }
+
+    // Process a directory MOVE_SELF after checking all rules on its descriptor.
+    fn handle_move_self(&mut self, wd_id: i32) -> Result<(), String> {
+        // Classify every rule sharing the descriptor before retiring any of them.
+        let Some(entry) = self.targets.get(&wd_id) else {
+            return Ok(());
+        };
+        let classified: Vec<(WatchTarget, TargetIdentity)> = entry
+            .targets
+            .iter()
+            .cloned()
+            .map(|target| {
+                let identity = classify_target(&target);
+                (target, identity)
+            })
+            .collect();
+        // Configured root self-move is fatal coverage loss; keep lookup errors visible.
+        if let Some((root, identity)) = classified
+            .iter()
+            .find(|(target, _)| self.is_root_target(target))
+        {
+            return match identity {
+                TargetIdentity::LookupError(detail) => {
+                    self.fail_root(root, "root_lookup_failed", Some(detail))
+                }
+                _ => self.fail_root(root, "root_moved", None),
+            };
+        }
+        // In-tree moves were rebased by MOVED_TO; stale children moved out.
+        for (target, identity) in classified {
+            match identity {
+                TargetIdentity::Same => self.replay_deferred(wd_id, target.rule_idx),
+                TargetIdentity::LookupError(detail) => {
+                    eprintln!(
+                        "rustwatch: cannot verify moved directory {}: {detail}",
+                        target.dir.display()
+                    );
+                    self.retire_subtree(target.rule_idx, &target.dir);
+                }
+                TargetIdentity::Replaced | TargetIdentity::Missing => {
+                    self.retire_subtree(target.rule_idx, &target.dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Process an IGNORED watch after checking root identity before removing state.
+    fn handle_ignored(&mut self, wd_id: i32) -> Result<(), String> {
+        // Classify shared rules before removing the descriptor mapping.
+        let Some(entry) = self.targets.get(&wd_id) else {
+            return Ok(());
+        };
+        let classified: Vec<(WatchTarget, TargetIdentity)> = entry
+            .targets
+            .iter()
+            .cloned()
+            .map(|target| {
+                let identity = classify_target(&target);
+                (target, identity)
+            })
+            .collect();
+        // Check for any lost configured root before retiring other rules.
+        let root_issue = classified
+            .iter()
+            .find(|(target, identity)| {
+                self.is_root_target(target) && !matches!(identity, TargetIdentity::Same)
+            })
+            .or_else(|| {
+                classified
+                    .iter()
+                    .find(|(target, _)| self.is_root_target(target))
+            });
+        if let Some((root, identity)) = root_issue {
+            return self.fail_root_identity(root, identity);
+        }
+        // The kernel removed this watch; report every non-root rule target lost.
+        self.targets.remove(&wd_id);
+        self.remove_deferred_for_wd(wd_id);
+        for (target, _) in classified {
+            self.pending.clear_for_wd(target.rule_idx, wd_id);
+            self.emit_coverage_lost(&target.dir, "watch_invalidated");
+        }
+        Ok(())
+    }
+
+    // Process a named file or directory event for all rules on a descriptor.
+    fn handle_named_event(
+        &mut self,
+        wd_id: i32,
+        mask: EventMask,
+        name: OsString,
+    ) -> Result<(), String> {
+        // Classify all rules sharing the descriptor before mutating state.
+        let Some(entry) = self.targets.get(&wd_id) else {
+            return Ok(());
+        };
+        let classified: Vec<(WatchTarget, TargetIdentity)> = entry
+            .targets
+            .iter()
+            .cloned()
+            .map(|target| {
+                let identity = classify_target(&target);
+                (target, identity)
+            })
+            .collect();
+        if classified.is_empty() {
+            return Ok(());
+        }
+        // Any identity mismatch on a configured root is fatal before retirement.
+        if let Some((root, identity)) = classified.iter().find(|(target, identity)| {
+            self.is_root_target(target) && !matches!(identity, TargetIdentity::Same)
+        }) {
+            return self.fail_root_identity(root, identity);
+        }
+        // Process each rule target with its verified or withheld path.
+        for (target, identity) in classified {
+            if matches!(identity, TargetIdentity::Same) {
+                let path = target.dir.join(&name);
+                if mask.contains(EventMask::ISDIR) {
+                    self.handle_directory_event(&path, target.rule_idx, mask);
+                } else {
+                    self.handle_file_event(path, target.rule_idx, wd_id, name.clone(), mask);
+                }
+            } else {
+                // Withhold unverified paths; directory traversal resolves later.
+                if mask.contains(EventMask::ISDIR) {
+                    continue;
+                }
+                // Preserve original creation time in the descriptor/name key.
+                if mask.contains(EventMask::CREATE) {
+                    let rule = &self.config.watch[target.rule_idx];
+                    if rule.inspect_new_file_contents || rule.watch_modifications {
+                        self.track_pending(target.rule_idx, wd_id, name.clone(), None);
+                    }
+                }
+                self.defer_event(
+                    wd_id,
+                    target.rule_idx,
+                    DeferredEvent {
+                        mask,
+                        name: name.clone(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Handle a directory creation or move-in for one rule.
+    fn handle_directory_event(&mut self, path: &Path, rule_idx: usize, mask: EventMask) {
+        // New directories are watched recursively when configured.
+        let is_new_dir = mask.contains(EventMask::CREATE) || mask.contains(EventMask::MOVED_TO);
+        let recursive = self.config.watch[rule_idx].recursive;
+        if !is_new_dir || !recursive {
+            return;
+        }
+        if let Err(err) = self.add_tree(path, rule_idx, true) {
+            eprintln!("rustwatch: cannot watch new dir {}: {err}", path.display());
+            self.emit_coverage_lost(path, "directory_watch_failed");
+        }
+    }
+
+    // Replay withheld events after their directory path identity is verified.
+    fn replay_deferred(&mut self, wd_id: i32, rule_idx: usize) {
+        // Only replay when events exist and the target is still current.
+        let key = (wd_id, rule_idx);
+        if !self.deferred.contains_key(&key) {
+            return;
+        }
+        let target = self
+            .targets
+            .get(&wd_id)
+            .and_then(|entry| entry.targets.iter().find(|t| t.rule_idx == rule_idx))
+            .cloned();
+        let Some(target) = target else {
+            self.remove_deferred_key(key);
+            return;
+        };
+        if !matches!(classify_target(&target), TargetIdentity::Same) {
+            return;
+        }
+        let Some(mut events) = self.deferred.remove(&key) else {
+            return;
+        };
+        self.deferred_count = self.deferred_count.saturating_sub(events.len());
+        while let Some(event) = events.pop_front() {
+            // Revalidate destination identity before emitting any path.
+            let target = self
+                .targets
+                .get(&wd_id)
+                .and_then(|entry| entry.targets.iter().find(|t| t.rule_idx == rule_idx))
+                .cloned();
+            let Some(target) = target else {
+                break;
+            };
+            if !matches!(classify_target(&target), TargetIdentity::Same) {
+                events.push_front(event);
+                self.deferred_count = self.deferred_count.saturating_add(events.len());
+                self.deferred.insert(key, events);
+                return;
+            }
+            let path = target.dir.join(&event.name);
+            self.handle_file_event(path, rule_idx, wd_id, event.name.clone(), event.mask);
+        }
+        if self.deferred_count == 0 {
+            self.deferred_overflow_reported = false;
+        }
+    }
+
+    // Buffer an unresolved file event with a bounded capacity fallback.
+    fn defer_event(&mut self, wd_id: i32, rule_idx: usize, event: DeferredEvent) {
+        // Drop new events once the unresolved buffer cap is reached.
+        if self.deferred_count >= DEFERRED_MAX_EVENTS {
+            if !self.deferred_overflow_reported {
+                self.deferred_overflow_reported = true;
+                eprintln!("rustwatch: deferred event buffer full; dropping unresolved events");
+                self.emit_coverage_lost(Path::new(""), "deferred_events_dropped");
+            }
+            return;
+        }
+        self.deferred
+            .entry((wd_id, rule_idx))
+            .or_default()
+            .push_back(event);
+        self.deferred_count += 1;
+    }
+
+    // Drop one deferred event queue and refresh the total count.
+    fn remove_deferred_key(&mut self, key: (i32, usize)) {
+        // Remove queued events for one descriptor/rule pair.
+        if let Some(events) = self.deferred.remove(&key) {
+            self.deferred_count = self.deferred_count.saturating_sub(events.len());
+        }
+        if self.deferred_count == 0 {
+            self.deferred_overflow_reported = false;
+        }
+    }
+
+    // Drop all deferred event queues for one descriptor.
+    fn remove_deferred_for_wd(&mut self, wd_id: i32) {
+        // Retain queues for other descriptors and refresh cached count.
+        self.deferred.retain(|(wd, _), _| *wd != wd_id);
+        self.refresh_deferred_count();
+    }
+
+    // Drop all deferred event queues for one rule.
+    fn remove_deferred_for_rule(&mut self, rule_idx: usize) {
+        // Retain queues for other rules and refresh cached count.
+        self.deferred.retain(|(_, rule), _| *rule != rule_idx);
+        self.refresh_deferred_count();
+    }
+
+    // Clear all deferred events after queue overflow.
+    fn clear_all_deferred(&mut self) {
+        // Drop all unresolved event buffers.
+        self.deferred.clear();
+        self.deferred_count = 0;
+        self.deferred_overflow_reported = false;
+    }
+
+    // Recompute cached deferred event count from queues.
+    fn refresh_deferred_count(&mut self) {
+        // Sum remaining queues after bulk removal.
+        self.deferred_count = self.deferred.values().map(VecDeque::len).sum();
+        if self.deferred_count == 0 {
+            self.deferred_overflow_reported = false;
+        }
+    }
+
+    // Check whether a target is the configured root of its rule.
+    fn is_root_target(&self, target: &WatchTarget) -> bool {
+        // Compare the rule's configured path with the target's current path.
+        self.config
+            .watch
+            .get(target.rule_idx)
+            .map(|rule| rule.path == target.dir)
+            .unwrap_or(false)
+    }
+
+    // Record configured root loss and propagate a fatal error.
+    fn fail_root(
+        &mut self,
+        target: &WatchTarget,
+        reason: &str,
+        detail: Option<&str>,
+    ) -> Result<(), String> {
+        // Clear pending state and emit the root-specific diagnostic.
+        let path = target.dir.clone();
+        self.pending.clear_rule(target.rule_idx);
+        self.remove_deferred_for_rule(target.rule_idx);
+        self.emit_coverage_lost(&path, reason);
+        let message = match reason {
+            "root_moved" => format!("watched root moved: {}", path.display()),
+            "root_lost" => format!("watched root lost: {}", path.display()),
+            _ => format!(
+                "watched root lookup failed: {}: {}",
+                path.display(),
+                detail.unwrap_or("lookup error")
+            ),
+        };
+        Err(message)
+    }
+
+    // Map a target identity classification to configured root failure handling.
+    fn fail_root_identity(
+        &mut self,
+        target: &WatchTarget,
+        identity: &TargetIdentity,
+    ) -> Result<(), String> {
+        // Convert classification into the documented root failure reason.
+        match identity {
+            TargetIdentity::Same => self.fail_root(target, "root_lost", None),
+            TargetIdentity::Replaced => self.fail_root(target, "root_moved", None),
+            TargetIdentity::Missing => self.fail_root(target, "root_lost", None),
+            TargetIdentity::LookupError(detail) => {
+                self.fail_root(target, "root_lookup_failed", Some(detail))
+            }
+        }
+    }
+
+    // Retire all stale targets beneath a moved-out directory for one rule.
+    fn retire_subtree(&mut self, rule_idx: usize, moved_dir: &Path) {
+        // Collect stale descriptors for this rule beneath the moved directory.
+        let mut stale_wds = Vec::new();
+        for (wd_id, entry) in &self.targets {
+            if entry.targets.iter().any(|target| {
+                target.rule_idx == rule_idx
+                    && target.dir.starts_with(moved_dir)
+                    && !matches!(classify_target(target), TargetIdentity::Same)
+            }) {
+                stale_wds.push(*wd_id);
+            }
+        }
+        // Remove each stale rule target and keep shared descriptors for other rules.
+        let mut retired_any = false;
+        for wd_id in stale_wds {
+            let mut removed = false;
+            let mut remove_entry = false;
+            if let Some(entry) = self.targets.get_mut(&wd_id) {
+                let before = entry.targets.len();
+                entry.targets.retain(|target| target.rule_idx != rule_idx);
+                removed = entry.targets.len() != before;
+                remove_entry = entry.targets.is_empty();
+            }
+            if remove_entry {
+                if let Some(entry) = self.targets.remove(&wd_id) {
+                    let _ = self.inotify.watches().remove(entry.wd);
+                }
+            }
+            if removed {
+                retired_any = true;
+                self.pending.clear_for_wd(rule_idx, wd_id);
+                self.remove_deferred_key((wd_id, rule_idx));
+            }
+        }
+        // Report one diagnostic for the moved-out subtree root.
+        if retired_any {
+            self.emit_coverage_lost(moved_dir, "watch_invalidated");
+        }
     }
 
     // Handle create/move-in/close-write events for one file and rule.
-    fn handle_file_event(&mut self, path: PathBuf, rule_idx: usize, mask: EventMask) {
+    fn handle_file_event(
+        &mut self,
+        path: PathBuf,
+        rule_idx: usize,
+        wd_id: i32,
+        name: OsString,
+        mask: EventMask,
+    ) {
         // Copy per-rule switches to avoid cloning the whole rule.
         let inspect_new = self.config.watch[rule_idx].inspect_new_file_contents;
         let watch_mods = self.config.watch[rule_idx].watch_modifications;
@@ -509,13 +864,17 @@ impl Watcher {
             }
             // Track new paths so their initial close is not treated as a modification.
             if created && (inspect_new || watch_mods) {
-                self.track_pending(rule_idx, path.clone());
+                self.track_pending(rule_idx, wd_id, name.clone(), Some(&path));
             }
         }
 
         // Close of a writable file: handle initial close of new files or later modifications.
         if mask.contains(EventMask::CLOSE_WRITE) {
-            if self.pending.remove(&(rule_idx, path.clone())).is_some() {
+            if self
+                .pending
+                .remove(&(rule_idx, wd_id, name.clone()))
+                .is_some()
+            {
                 // Initial close of a newly created file: content-scan if configured.
                 if scans_on_initial_close(inspect_new) {
                     self.scan_file(&path, rule_idx);
@@ -555,10 +914,31 @@ impl Watcher {
         self.emit(event);
     }
 
-    // Track a newly created path with bounded size and expiry.
-    fn track_pending(&mut self, rule_idx: usize, path: PathBuf) {
-        // Delegate bounded tracking and translate outcomes to diagnostics.
-        match self.pending.track((rule_idx, path.clone()), Instant::now()) {
+    // Track a newly created descriptor/name key with bounded size and expiry.
+    fn track_pending(&mut self, rule_idx: usize, wd_id: i32, name: OsString, path: Option<&Path>) {
+        // Use the current instant for live tracking.
+        self.track_pending_at(rule_idx, wd_id, name, Instant::now(), path);
+    }
+
+    // Track pending state at an explicit time and translate sweep outcomes.
+    fn track_pending_at(
+        &mut self,
+        rule_idx: usize,
+        wd_id: i32,
+        name: OsString,
+        now: Instant,
+        path: Option<&Path>,
+    ) {
+        // Delegate bounded tracking and report expiry independently of outcome.
+        let result = self.pending.track((rule_idx, wd_id, name), now);
+        if result.expired > 0 {
+            eprintln!(
+                "rustwatch: expired {} pending new-file entries",
+                result.expired
+            );
+            self.emit_coverage_lost(Path::new(""), "pending_entries_expired");
+        }
+        match result.outcome {
             TrackOutcome::Tracked { recovered } => {
                 if let Some(count) = recovered {
                     eprintln!(
@@ -576,7 +956,7 @@ impl Watcher {
                     eprintln!(
                         "rustwatch: pending new-file limit reached; content scan may skip a close"
                     );
-                    self.emit_coverage_lost(&path, "pending_limit_reached");
+                    self.emit_coverage_lost(path.unwrap_or(Path::new("")), "pending_limit_reached");
                 }
             }
         }
@@ -652,12 +1032,17 @@ impl Watcher {
     }
 }
 
-// Check that a watched directory path still refers to the registered inode.
-fn target_is_current(target: &WatchTarget) -> bool {
-    // Metadata lookup must succeed for the exact directory identity.
-    fs::metadata(&target.dir)
-        .map(|meta| meta.is_dir() && meta.dev() == target.dev && meta.ino() == target.ino)
-        .unwrap_or(false)
+// Classify whether a watched path still refers to the registered directory.
+fn classify_target(target: &WatchTarget) -> TargetIdentity {
+    // Distinguish missing paths, replaced directories, and lookup errors.
+    match fs::metadata(&target.dir) {
+        Ok(meta) if meta.is_dir() && meta.dev() == target.dev && meta.ino() == target.ino => {
+            TargetIdentity::Same
+        }
+        Ok(_) => TargetIdentity::Replaced,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => TargetIdentity::Missing,
+        Err(err) => TargetIdentity::LookupError(err.to_string()),
+    }
 }
 
 // Report no-follow size only for regular files.
@@ -834,37 +1219,82 @@ mod tests {
         }
     }
 
+    // Build a Watcher with a temporary log file for event-sequence tests.
+    fn test_watcher(config_json: &str, log: &Path) -> Watcher {
+        // Reuse production construction with log-only alerting.
+        let config = Config::from_json(config_json).expect("valid config");
+        let logger = Logger::new(log).expect("logger");
+        let alerts = AlertSender::new(None, HashMap::new()).expect("alerts");
+        Watcher::new(config, logger, alerts).expect("watcher")
+    }
+
+    // Build a named event for synthetic dispatch tests.
+    fn named_event(wd_id: i32, mask: EventMask, name: &str) -> FsEvent {
+        // Convert the test name to the platform event representation.
+        FsEvent {
+            wd_id,
+            mask,
+            name: Some(OsString::from(name)),
+        }
+    }
+
+    // Find the watch descriptor id for a rule and mapped directory.
+    fn wd_for(watcher: &Watcher, rule_idx: usize, dir: &Path) -> i32 {
+        // Search active rule targets for the expected path.
+        watcher
+            .targets
+            .iter()
+            .find_map(|(wd_id, entry)| {
+                entry
+                    .targets
+                    .iter()
+                    .any(|target| target.rule_idx == rule_idx && target.dir == dir)
+                    .then_some(*wd_id)
+            })
+            .expect("watch descriptor for directory")
+    }
+
+    // Read logged events from a test log file.
+    fn logged_events(log: &Path) -> Vec<crate::event::Event> {
+        // Parse complete JSONL lines written by the watcher.
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid event json"))
+            .collect()
+    }
+
     #[test]
     fn pending_tracker_limits_sweeps_and_recovers() {
         // Tiny tracker proves sweep interval, existing-key and recovery behavior.
         let t0 = Instant::now();
         let mut tracker =
             PendingFiles::with_limits(t0, 2, Duration::from_secs(10), Duration::from_secs(60));
-        assert!(matches!(
-            tracker.track((0, PathBuf::from("a")), t0),
-            TrackOutcome::Tracked { .. }
-        ));
-        assert!(matches!(
-            tracker.track((0, PathBuf::from("b")), t0),
-            TrackOutcome::Tracked { .. }
-        ));
+        let key_a = (0, 1, OsString::from("a"));
+        let key_b = (0, 1, OsString::from("b"));
+        let first = tracker.track(key_a.clone(), t0);
+        assert!(matches!(first.outcome, TrackOutcome::Tracked { .. }));
+        assert_eq!(first.expired, 0);
+        let second = tracker.track(key_b, t0);
+        assert!(matches!(second.outcome, TrackOutcome::Tracked { .. }));
         // Existing key is handled before capacity rejection.
-        assert!(matches!(
-            tracker.track((0, PathBuf::from("a")), t0 + Duration::from_secs(1)),
-            TrackOutcome::Existing
-        ));
+        let existing = tracker.track(key_a.clone(), t0 + Duration::from_secs(1));
+        assert!(matches!(existing.outcome, TrackOutcome::Existing));
         // 1000 creates at capacity within the sweep interval are rejected without sweeps.
         for i in 0..1000 {
-            let outcome = tracker.track(
-                (0, PathBuf::from(format!("x{i}"))),
+            let result = tracker.track(
+                (0, 1, OsString::from(format!("x{i}"))),
                 t0 + Duration::from_secs(2),
             );
-            assert!(matches!(outcome, TrackOutcome::Rejected { .. }));
+            assert!(matches!(result.outcome, TrackOutcome::Rejected { .. }));
+            assert_eq!(result.expired, 0);
         }
         assert_eq!(tracker.rejected_since_recovery, 1000);
         // Advancing past sweep interval expires old entries and tracks new keys.
         let later = t0 + Duration::from_secs(61);
-        match tracker.track((0, PathBuf::from("new")), later) {
+        let result = tracker.track((0, 1, OsString::from("new")), later);
+        assert_eq!(result.expired, 2);
+        match result.outcome {
             TrackOutcome::Tracked { recovered } => assert_eq!(recovered, Some(1000)),
             _ => panic!("expected recovery tracking"),
         }
@@ -872,20 +1302,592 @@ mod tests {
     }
 
     #[test]
-    fn pending_tracker_rebases_keys_across_directory_rename() {
-        // Pending initial-close state follows a renamed parent path.
+    fn pending_expiry_emits_one_summary_per_nonempty_sweep() {
+        // Tiny tracker limits plus explicit clock verify event output and map length.
+        let dir = temp_dir("pending-expiry");
+        let watched = dir.join("watched");
+        fs::create_dir_all(&watched).expect("watched");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{ "path": "{}", "match_extensions": ["flag"] }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let t0 = Instant::now();
+        watcher.pending =
+            PendingFiles::with_limits(t0, 10, Duration::from_secs(120), Duration::from_secs(60));
+        watcher.track_pending_at(0, 1, OsString::from("a"), t0, None);
+        watcher.track_pending_at(0, 1, OsString::from("b"), t0, None);
+        assert_eq!(watcher.pending.entries.len(), 2);
+        // Sweep at t0+65 is empty because entries are younger than max_age.
+        watcher.track_pending_at(
+            0,
+            1,
+            OsString::from("a"),
+            t0 + Duration::from_secs(65),
+            None,
+        );
+        assert!(!logged_events(&log)
+            .iter()
+            .any(|event| event.reasons.iter().any(|r| r == "pending_entries_expired")));
+        assert_eq!(watcher.pending.entries.len(), 2);
+        // Next sweep expires two entries and emits one global summary.
+        watcher.track_pending_at(
+            0,
+            1,
+            OsString::from("c"),
+            t0 + Duration::from_secs(126),
+            None,
+        );
+        let expiry_events: Vec<_> = logged_events(&log)
+            .into_iter()
+            .filter(|event| {
+                event.event == "coverage_lost"
+                    && event.path.is_empty()
+                    && event.reasons == vec!["pending_entries_expired".to_string()]
+            })
+            .collect();
+        assert_eq!(expiry_events.len(), 1);
+        assert_eq!(watcher.pending.entries.len(), 1);
+        // Later empty sweep emits no duplicate and keeps current entries.
+        watcher.track_pending_at(
+            0,
+            1,
+            OsString::from("d"),
+            t0 + Duration::from_secs(187),
+            None,
+        );
+        let expiry_events: Vec<_> = logged_events(&log)
+            .into_iter()
+            .filter(|event| {
+                event.event == "coverage_lost"
+                    && event.path.is_empty()
+                    && event.reasons == vec!["pending_entries_expired".to_string()]
+            })
+            .collect();
+        assert_eq!(expiry_events.len(), 1);
+        assert_eq!(watcher.pending.entries.len(), 2);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pending_key_survives_directory_rename_by_descriptor() {
+        // Pending keys use descriptor/name so rename does not require key rebasing.
         let t0 = Instant::now();
         let mut tracker = PendingFiles::new(t0);
-        tracker.track(
-            (0, PathBuf::from("/watch/old/report.php")),
-            t0 + Duration::from_secs(1),
+        let key = (0, 7, OsString::from("report.php"));
+        tracker.track(key.clone(), t0 + Duration::from_secs(1));
+        assert!(tracker.remove(&key).is_some());
+        assert!(tracker.remove(&key).is_none());
+    }
+
+    #[test]
+    fn queued_create_survives_parent_rename_for_both_policies() {
+        // Simulate create, rename and close arriving in separate read batches.
+        for policy in [(true, false, false), (true, true, true)] {
+            let dir = temp_dir("queued-rename");
+            let watched = dir.join("watched");
+            let child = watched.join("child");
+            fs::create_dir_all(&child).expect("dirs");
+            let log = dir.join("events.jsonl");
+            let config = format!(
+                r#"{{
+                  "watch": [{{
+                    "path": "{}",
+                    "recursive": true,
+                    "match_extensions": ["flag"],
+                    "inspect_new_file_contents": {},
+                    "watch_modifications": {},
+                    "inspect_modified_file_contents": {},
+                    "scanners": ["php"]
+                  }}],
+                  "log_file": "{}"
+                }}"#,
+                watched.display(),
+                policy.0,
+                policy.1,
+                policy.2,
+                log.display()
+            );
+            let mut watcher = test_watcher(&config, &log);
+            let root_wd = wd_for(&watcher, 0, &watched);
+            let child_wd = wd_for(&watcher, 0, &child);
+            // Rename parent and write file after open to match queued events.
+            let current = watched.join("renamed");
+            fs::rename(&child, &current).expect("rename child");
+            fs::write(current.join("report.flag"), b"<?php ").expect("write file");
+            // Batch 1: queued CREATE arrives while old path identity is stale.
+            watcher
+                .dispatch_event(named_event(child_wd, EventMask::CREATE, "report.flag"))
+                .expect("dispatch create");
+            assert!(logged_events(&log).is_empty());
+            let pending_key = (0, child_wd, OsString::from("report.flag"));
+            let created_at = *watcher
+                .pending
+                .entries
+                .get(&pending_key)
+                .expect("deferred create tracked");
+            // Batch 2: parent MOVED_TO resolves the destination and replays create.
+            let moved_dir = named_event(root_wd, EventMask::MOVED_TO | EventMask::ISDIR, "renamed");
+            watcher.dispatch_event(moved_dir).expect("dispatch rename");
+            assert_eq!(watcher.pending.entries.get(&pending_key), Some(&created_at));
+            let file = current.join("report.flag");
+            let types: Vec<String> = logged_events(&log)
+                .into_iter()
+                .filter(|event| event.path == file.to_string_lossy())
+                .map(|event| event.event)
+                .collect();
+            assert_eq!(types, vec!["filename_match"]);
+            // Batch 3: MOVE_SELF confirms in-tree resolution; close scans once.
+            watcher
+                .dispatch_event(FsEvent {
+                    wd_id: child_wd,
+                    mask: EventMask::MOVE_SELF,
+                    name: None,
+                })
+                .expect("dispatch move self");
+            watcher
+                .dispatch_event(named_event(child_wd, EventMask::CLOSE_WRITE, "report.flag"))
+                .expect("dispatch close");
+            let events = logged_events(&log);
+            let final_types: Vec<String> = events
+                .iter()
+                .filter(|event| event.path == file.to_string_lossy())
+                .map(|event| event.event.clone())
+                .collect();
+            assert_eq!(final_types, vec!["filename_match", "content_match"]);
+            assert!(!events.iter().any(|event| event.path.contains("/child/")));
+            assert!(!events.iter().any(|event| event.event == "file_modified"));
+            // A later edit follows the rule's modification policy.
+            fs::write(&file, b"<?php  ").expect("edit file");
+            watcher
+                .dispatch_event(named_event(child_wd, EventMask::CLOSE_WRITE, "report.flag"))
+                .expect("dispatch later close");
+            let later_types: Vec<String> = logged_events(&log)
+                .into_iter()
+                .filter(|event| event.path == file.to_string_lossy())
+                .map(|event| event.event)
+                .collect();
+            if policy.1 {
+                assert_eq!(
+                    later_types,
+                    vec![
+                        "filename_match",
+                        "content_match",
+                        "file_modified",
+                        "content_match"
+                    ]
+                );
+            } else {
+                assert_eq!(later_types, vec!["filename_match", "content_match"]);
+            }
+            fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn queued_nested_child_rename_replays_file_for_final_path() {
+        // A queued create in a nested directory follows a top-level rename.
+        let dir = temp_dir("queued-nested");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        let nested = child.join("nested");
+        fs::create_dir_all(&nested).expect("nested dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{
+                "path": "{}",
+                "recursive": true,
+                "match_extensions": ["flag"],
+                "inspect_new_file_contents": true,
+                "scanners": ["php"]
+              }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            log.display()
         );
-        tracker.rebase(Path::new("/watch/old"), Path::new("/watch/new"), 0);
-        assert!(tracker
-            .remove(&(0, PathBuf::from("/watch/new/report.php")))
-            .is_some());
-        assert!(tracker
-            .remove(&(0, PathBuf::from("/watch/old/report.php")))
-            .is_none());
+        let mut watcher = test_watcher(&config, &log);
+        let root_wd = wd_for(&watcher, 0, &watched);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let nested_wd = wd_for(&watcher, 0, &nested);
+        let renamed = watched.join("renamed");
+        fs::rename(&child, &renamed).expect("rename parent");
+        let final_file = renamed.join("nested").join("report.flag");
+        fs::write(&final_file, b"<?php ").expect("write final file");
+        watcher
+            .dispatch_event(named_event(nested_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch nested create");
+        watcher
+            .dispatch_event(named_event(
+                root_wd,
+                EventMask::MOVED_TO | EventMask::ISDIR,
+                "renamed",
+            ))
+            .expect("dispatch parent rename");
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: child_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch move self");
+        watcher
+            .dispatch_event(named_event(
+                nested_wd,
+                EventMask::CLOSE_WRITE,
+                "report.flag",
+            ))
+            .expect("dispatch nested close");
+        let events = logged_events(&log);
+        let final_types: Vec<String> = events
+            .iter()
+            .filter(|event| event.path == final_file.to_string_lossy())
+            .map(|event| event.event.clone())
+            .collect();
+        assert_eq!(final_types, vec!["filename_match", "content_match"]);
+        assert!(!events.iter().any(|event| event.path.contains("/child/")));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn queued_rename_replays_for_two_overlapping_rules() {
+        // A rename beneath an overlapping parent/child pair resolves for both rules.
+        let dir = temp_dir("queued-overlap");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        let inner = child.join("inner");
+        fs::create_dir_all(&inner).expect("dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [
+                {{ "path": "{}", "recursive": true,
+                   "match_extensions": ["flag"], "inspect_new_file_contents": true,
+                   "scanners": ["php"] }},
+                {{ "path": "{}", "recursive": true,
+                   "match_extensions": ["flag"], "inspect_new_file_contents": true,
+                   "scanners": ["php"] }}
+              ],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            child.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let inner_wd = wd_for(&watcher, 0, &inner);
+        let renamed = child.join("inner2");
+        fs::rename(&inner, &renamed).expect("rename inner");
+        let final_file = renamed.join("report.flag");
+        fs::write(&final_file, b"<?php ").expect("write");
+        watcher
+            .dispatch_event(named_event(inner_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch create");
+        watcher
+            .dispatch_event(named_event(
+                child_wd,
+                EventMask::MOVED_TO | EventMask::ISDIR,
+                "inner2",
+            ))
+            .expect("dispatch rename");
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: inner_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch move self");
+        watcher
+            .dispatch_event(named_event(inner_wd, EventMask::CLOSE_WRITE, "report.flag"))
+            .expect("dispatch close");
+        let events = logged_events(&log);
+        let final_types: Vec<String> = events
+            .iter()
+            .filter(|event| event.path == final_file.to_string_lossy())
+            .map(|event| event.event.clone())
+            .collect();
+        assert_eq!(
+            final_types,
+            vec![
+                "filename_match",
+                "filename_match",
+                "content_match",
+                "content_match"
+            ]
+        );
+        assert!(!events.iter().any(|event| event.path.contains("/inner/")));
+        assert!(!events.iter().any(|event| event.event == "file_modified"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn modifications_only_policy_after_queued_parent_rename() {
+        // Initial close stays quiet for content, later edit scans once.
+        let dir = temp_dir("queued-mods-only");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        fs::create_dir_all(&child).expect("dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{
+                "path": "{}",
+                "recursive": true,
+                "match_extensions": ["flag"],
+                "inspect_new_file_contents": false,
+                "watch_modifications": true,
+                "inspect_modified_file_contents": true,
+                "scanners": ["php"]
+              }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let root_wd = wd_for(&watcher, 0, &watched);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let renamed = watched.join("renamed");
+        fs::rename(&child, &renamed).expect("rename child");
+        let file = renamed.join("report.flag");
+        fs::write(&file, b"<?php ").expect("write");
+        watcher
+            .dispatch_event(named_event(child_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch create");
+        watcher
+            .dispatch_event(named_event(
+                root_wd,
+                EventMask::MOVED_TO | EventMask::ISDIR,
+                "renamed",
+            ))
+            .expect("dispatch rename");
+        watcher
+            .dispatch_event(named_event(child_wd, EventMask::CLOSE_WRITE, "report.flag"))
+            .expect("dispatch initial close");
+        let initial: Vec<String> = logged_events(&log)
+            .into_iter()
+            .filter(|event| event.path == file.to_string_lossy())
+            .map(|event| event.event)
+            .collect();
+        assert_eq!(initial, vec!["filename_match"]);
+        fs::write(&file, b"<?php  ").expect("edit");
+        watcher
+            .dispatch_event(named_event(child_wd, EventMask::CLOSE_WRITE, "report.flag"))
+            .expect("dispatch edit close");
+        let later: Vec<String> = logged_events(&log)
+            .into_iter()
+            .filter(|event| event.path == file.to_string_lossy())
+            .map(|event| event.event)
+            .collect();
+        assert_eq!(
+            later,
+            vec!["filename_match", "file_modified", "content_match"]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn overlapping_child_root_loss_is_fatal_for_both_actions() {
+        // Parent/child overlapping rules exit on child root replace or deletion.
+        for replace in [true, false] {
+            let dir = temp_dir("overlap-root");
+            let watched = dir.join("watched");
+            let child = watched.join("child");
+            fs::create_dir_all(&child).expect("dirs");
+            let log = dir.join("events.jsonl");
+            let config = format!(
+                r#"{{
+                  "watch": [
+                    {{ "path": "{}", "recursive": true,
+                       "match_extensions": ["flag"] }},
+                    {{ "path": "{}", "recursive": true,
+                       "match_extensions": ["flag"] }}
+                  ],
+                  "log_file": "{}"
+                }}"#,
+                watched.display(),
+                child.display(),
+                log.display()
+            );
+            let mut watcher = test_watcher(&config, &log);
+            let child_wd = wd_for(&watcher, 1, &child);
+            if replace {
+                fs::rename(&child, dir.join("retired")).expect("rename child");
+                fs::create_dir(&child).expect("replacement");
+            } else {
+                fs::remove_dir(&child).expect("remove child");
+            }
+            let err = watcher
+                .dispatch_event(named_event(child_wd, EventMask::CREATE, "queued.flag"))
+                .expect_err("child root loss is fatal");
+            let expected_reason = if replace {
+                assert!(err.contains("watched root moved"));
+                "root_moved"
+            } else {
+                assert!(err.contains("watched root lost"));
+                "root_lost"
+            };
+            let events = logged_events(&log);
+            assert!(events.iter().any(|event| {
+                event.event == "coverage_lost"
+                    && event.path == child.to_string_lossy()
+                    && event.reasons.iter().any(|reason| reason == expected_reason)
+            }));
+            // Parent rule mapping was not retired before root failure.
+            assert!(watcher.targets.values().any(|entry| entry
+                .targets
+                .iter()
+                .any(|target| target.rule_idx == 0 && target.dir == child)));
+            fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn queued_create_moved_out_is_dropped_and_reported() {
+        // Queued create in a moved-out child never restores old-path alerts.
+        let dir = temp_dir("queued-move-out");
+        let watched = dir.join("watched");
+        let child = watched.join("child");
+        fs::create_dir_all(&child).expect("dirs");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [{{
+                "path": "{}",
+                "recursive": true,
+                "match_extensions": ["flag"],
+                "inspect_new_file_contents": true
+              }}],
+              "log_file": "{}"
+            }}"#,
+            watched.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let child_wd = wd_for(&watcher, 0, &child);
+        let retired = dir.join("retired");
+        fs::rename(&child, &retired).expect("move out");
+        fs::write(retired.join("report.flag"), b"<?php ").expect("write");
+        watcher
+            .dispatch_event(named_event(child_wd, EventMask::CREATE, "report.flag"))
+            .expect("dispatch create");
+        watcher
+            .dispatch_event(FsEvent {
+                wd_id: child_wd,
+                mask: EventMask::MOVE_SELF,
+                name: None,
+            })
+            .expect("dispatch move self");
+        watcher
+            .dispatch_event(named_event(child_wd, EventMask::CLOSE_WRITE, "report.flag"))
+            .expect("dispatch close");
+        let events = logged_events(&log);
+        assert!(!events.iter().any(|event| event.event == "filename_match"));
+        assert!(!events.iter().any(|event| event.event == "content_match"));
+        assert!(events.iter().any(|event| {
+            event.event == "coverage_lost"
+                && event.path == child.to_string_lossy()
+                && event.reasons.iter().any(|r| r == "watch_invalidated")
+        }));
+        assert!(watcher.pending.entries.is_empty());
+        assert!(!watcher.targets.contains_key(&child_wd));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn busy_root_identity_mismatch_exits_before_retiring_mappings() {
+        // Queued event on a replaced root must fail with root_moved and clear state.
+        let dir = temp_dir("root-mismatch");
+        let root_a = dir.join("root-a");
+        let root_b = dir.join("root-b");
+        fs::create_dir_all(&root_a).expect("root a");
+        fs::create_dir_all(&root_b).expect("root b");
+        let log = dir.join("events.jsonl");
+        let config = format!(
+            r#"{{
+              "watch": [
+                {{ "path": "{}", "match_extensions": ["flag"] }},
+                {{ "path": "{}", "match_extensions": ["flag"],
+                   "inspect_new_file_contents": true }}
+              ],
+              "log_file": "{}"
+            }}"#,
+            root_a.display(),
+            root_b.display(),
+            log.display()
+        );
+        let mut watcher = test_watcher(&config, &log);
+        let wd_b = wd_for(&watcher, 1, &root_b);
+        watcher.track_pending_at(1, wd_b, OsString::from("queued.flag"), Instant::now(), None);
+        watcher.track_pending_at(
+            0,
+            wd_for(&watcher, 0, &root_a),
+            OsString::from("other.flag"),
+            Instant::now(),
+            None,
+        );
+        let retired = dir.join("retired");
+        fs::rename(&root_b, &retired).expect("move root");
+        fs::create_dir(&root_b).expect("replacement root");
+        let err = watcher
+            .dispatch_event(named_event(wd_b, EventMask::CREATE, "queued.flag"))
+            .expect_err("root replacement is fatal");
+        assert!(err.contains("watched root moved"));
+        let events = logged_events(&log);
+        assert!(events.iter().any(|event| {
+            event.event == "coverage_lost"
+                && event.path == root_b.to_string_lossy()
+                && event.reasons.iter().any(|r| r == "root_moved")
+        }));
+        assert_eq!(watcher.pending.entries.len(), 1);
+        assert!(watcher
+            .targets
+            .get(&wd_b)
+            .map(|entry| entry
+                .targets
+                .iter()
+                .any(|t| t.rule_idx == 1 && t.dir == root_b))
+            .unwrap_or(false));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn target_classification_distinguishes_identity_states() {
+        // Classify same, missing, replaced and lookup error outcomes.
+        let dir = temp_dir("classification");
+        let path = dir.join("dir");
+        fs::create_dir(&path).expect("dir");
+        let meta = fs::metadata(&path).expect("meta");
+        let target = WatchTarget {
+            dir: path.clone(),
+            rule_idx: 0,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        assert!(matches!(classify_target(&target), TargetIdentity::Same));
+        fs::remove_dir(&path).expect("remove dir");
+        assert!(matches!(classify_target(&target), TargetIdentity::Missing));
+        fs::create_dir(&path).expect("replacement dir");
+        assert!(matches!(classify_target(&target), TargetIdentity::Replaced));
+        let file = dir.join("file");
+        fs::write(&file, b"x").expect("file");
+        let bad = WatchTarget {
+            dir: file.join("below"),
+            rule_idx: 0,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        assert!(matches!(
+            classify_target(&bad),
+            TargetIdentity::LookupError(_)
+        ));
+        fs::remove_dir_all(dir).ok();
     }
 }

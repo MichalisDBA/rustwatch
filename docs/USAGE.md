@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.4.6-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.6
+tar -xzf rustwatch-v0.4.7-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.7
 ./rustwatch --version
-# rustwatch 0.4.6
+# rustwatch 0.4.7
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.4.6-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.4.7-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.4.6-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.4.6
+tar -xzf rustwatch-v0.4.7-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.4.7
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.4.6
+cd rustwatch-v0.4.7
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version
@@ -214,7 +214,7 @@ For a line-by-line annotated example, see [`CONFIGURATION.md`](CONFIGURATION.md)
 | `watch[].recursive` | No | `true` | Watch existing and newly created subdirectories |
 | `watch[].match_extensions` | No | `[]` | Case-insensitive suffix-segment matches; leading dot ignored; leading stem skipped (`php.jpg` not matched; `avatar.php.jpg` matched) |
 | `watch[].match_names` | No | `[]` | Case-insensitive exact filename matches (e.g. `.user.ini`, `.htaccess`) |
-| `watch[].inspect_new_file_contents` | No | `false` | When `true`, content-scan each newly created/moved-in file regardless of extension |
+| `watch[].inspect_new_file_contents` | No | `false` | When `true`, content-scan each newly created file at initial close and moved-in files per policy matrix, regardless of extension |
 | `watch[].watch_modifications` | No | `false` | When `true`, emit `file_modified` for close-after-write changes to existing files with matched filenames |
 | `watch[].inspect_modified_file_contents` | No | `false` | When `true`, content-scan modified existing files once on close-write; requires `watch_modifications: true` |
 | `watch[].scanners` | No | `["php", "python", "shell"]` when scanning enabled | Content scanner names (`php`, `python`, `shell`); unknown names fail config validation |
@@ -228,25 +228,26 @@ Unknown JSON fields are rejected to catch typos.
 
 ### Behavior summary
 
-- Watches directories with inotify for `CREATE`, `MOVED_TO`, and `CLOSE_WRITE`.
+- Watches directories with inotify for `CREATE`, `MOVED_TO`, `CLOSE_WRITE`, and `MOVE_SELF`.
 - **Filename match**: immediate `filename_match` event on create or move-in.
-- **Content scan enabled for new files**: after a new file finishes writing (or immediately on move-in), it is read once up to `max_scan_bytes`, SHA-256 is computed, configured scanners run; no filename/extension is required for detection.
+- **Content scan enabled for new files**: after a new file finishes writing (or immediately on move-in when the policy applies), it is read once up to `max_scan_bytes`, SHA-256 is computed, configured scanners run; no filename/extension is required for detection.
 - **Modified existing files**: when `watch_modifications: true`, close-after-write modifications of files existing before or after startup emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, content is scanned once and `content_match` is emitted on findings.
-- **Low-load behavior**: watches only `CREATE | MOVED_TO | CLOSE_WRITE` (no `IN_MODIFY`, `IN_OPEN`, or `IN_ACCESS`), does no startup/full scans, bounds reads with a one-open symlink-safe handle and `max_scan_bytes + 1` sentinel, and only reads files when content inspection is enabled.
-- **Coverage tracking**: directory renames rebase paths and pending close keys; configured roots use `MOVE_SELF` detection; moved-out children are retired via identity validation; watch invalidation, unreadable dirs/entries, queue overflow, root loss/move, and pending-limit issues emit `coverage_lost`. Loss of a configured root exits for supervised restart. Populated incoming directories are watched for future events only.
+- **Low-load behavior**: watches only `CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF` (no `IN_MODIFY`, `IN_OPEN`, or `IN_ACCESS`), does no startup/full scans, bounds reads with a one-open symlink-safe handle and `max_scan_bytes + 1` sentinel, and only reads files when content inspection is enabled.
+- **Coverage tracking**: directory renames rebase paths; pending initial-close state is keyed by directory descriptor and basename so queued file events survive in-tree parent renames and replay only after destination identity verification (bounded buffer reports `deferred_events_dropped` on overflow); configured roots classify identity before mappings are removed and exit with `root_moved`, `root_lost`, or `root_lookup_failed`; moved-out child subtrees are retired as a unit and kernel watches are released after the last rule leaves; watch invalidation, unreadable dirs/entries, queue overflow, root loss/move/lookup failure, pending expiry/limit, and deferred-event overflow emit `coverage_lost`. Loss of a configured root exits for supervised restart. Populated incoming directories are watched for future events only.
 - **Policy matrix**: a newly created file is inspected at its initial close when `inspect_new_file_contents` is on; a completed file moved in is inspected if either new-file inspection or enabled modification inspection is on; later edits require both modification switches. See the table in `docs/CONFIGURATION.md`.
 
 ### Coverage-loss runbook
 
 | Signal | Response |
 |---|---|
-| `root_moved` / `root_lost` / root error exit | Keep watch roots stable across deployments; verify coverage on the final path with a harmless marker; restart under supervision; treat events during the gap as unverified. |
+| `root_moved` / `root_lost` / `root_lookup_failed` / root error exit | Keep watch roots stable across deployments; investigate lookup errors; verify coverage on the final path with a harmless marker; restart under supervision; treat events during the gap as unverified. |
 | `inotify_queue_overflow` | Treat coverage as uncertain; perform a controlled restart, verify configured directories, and review the affected interval separately. |
 | `watch_invalidated` on a child | Correlate with planned deletion/deployment; escalate if an expected directory still lacks coverage. |
+| `deferred_events_dropped` | Unresolved rename events exceeded the bounded buffer; treat affected directory classification as unverified and restart supervision if expected coverage is missing. |
 | `directory_unreadable` / `directory_entry_unreadable` / `directory_watch_failed` | Check permissions, inotify watch limits/resources, and verify registration after correction. |
 | `pending_entries_expired` / `pending_limit_reached` / recovery | Check upload duration/concurrency; rejected counts are summarized when tracking recovers. |
 
-Global coverage events (`inotify_queue_overflow`, `pending_entries_expired`) have an empty `path`; root/subtree events carry the affected path. Non-UTF-8 paths include optional `path_bytes_hex`.
+Global coverage events (`inotify_queue_overflow`, `pending_entries_expired`, `deferred_events_dropped`, recovery) have an empty `path`; root/subtree events carry the affected path. Non-UTF-8 paths include optional `path_bytes_hex`.
 - **Normal uploads**: a new file with no filename match and no scanner findings produces no log line and no webhook.
 - **No existing-file scan at startup**; only new/moved-in files and, when enabled, files modified after startup are inspected.
 - **No quarantine/delete**: log and webhook only.
@@ -260,7 +261,7 @@ Global coverage events (`inotify_queue_overflow`, `pending_entries_expired`) hav
 
 ### Multiple watches
 
-Each entry in `watch` has its own matcher and scan settings. Use `inspect_new_file_contents: false` and `watch_modifications: false` for filename-only alerts (no content reads). Enable `inspect_new_file_contents` for new/moved-in files and `watch_modifications` + `inspect_modified_file_contents` for modifications where content inspection is wanted.
+Each entry in `watch` has its own matcher and scan settings. Use `inspect_new_file_contents: false` and `watch_modifications: false` for filename-only alerts (no content reads). Enable `inspect_new_file_contents` for new files and moved-in files, and `watch_modifications` + `inspect_modified_file_contents` for modifications where content inspection is wanted (moved-in files also scan when enabled edit inspection applies; see the policy matrix).
 
 ## 5. Running
 
@@ -401,7 +402,7 @@ Common checks:
 - **Overflow warnings**: a burst of events exceeded the kernel queue; increase `max_queued_events` or reduce watched churn. The warning is written to stderr/journald.
 - **Webhook not arriving**: check DNS/HTTPS connectivity from the host, `webhook_url` format (`http://` or `https://`), and journal logs for `rustwatch: webhook ...` errors. Check the JSONL log to confirm the event was detected.
 - **Large files not scanned**: files over `max_scan_bytes` are skipped with a stderr warning; filename alerts still work.
-- **Hidden code in an image not detected**: confirm the relevant content-scan option is enabled on that rule (`inspect_new_file_contents` for new/moved-in files, `inspect_modified_file_contents` + `watch_modifications` for edits) and that `scanners` includes `php`, `python`, or `shell` as needed. Inspection is content-based and does not rely on the file extension.
+- **Hidden code in an image not detected**: confirm the relevant content-scan option is enabled on that rule (`inspect_new_file_contents` for new files and moved-in files, `inspect_modified_file_contents` + `watch_modifications` for edits and also moved-in files) and that `scanners` includes `php`, `python`, or `shell` as needed. Inspection is content-based and does not rely on the file extension.
 - **`magic` values**: `php` means PHP markers found; `text` means printable text (e.g., plain Python/shell scripts); an image type means image magic header; `unknown` means binary without a recognized signature.
 - **Changes to existing `.php` files not logged**: confirm `watch_modifications: true`; for content findings also enable `inspect_modified_file_contents: true`.
 - **Coverage loss**: `coverage_lost` events indicate degraded watch state; if the watcher exits with `watched root lost`, check the configured root and restart under supervision.

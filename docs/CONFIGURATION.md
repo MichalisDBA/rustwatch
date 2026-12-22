@@ -30,10 +30,11 @@ Unknown fields are rejected so typos are caught immediately.
       // Case-insensitive exact filenames to alert on.
       "match_names": [".user.ini", ".htaccess"],
 
-      // Content scanning for NEW and MOVED-IN files.
-      // false = no content reads for new/moved files.
-      // true  = read each newly created/moved-in file once (up to max_scan_bytes)
-      //         regardless of extension and run the configured scanners.
+      // Content scanning for newly created files (moved-in files also follow
+      // enabled modification inspection; see the policy matrix below).
+      // false = no content read on initial close of newly created files.
+      // true  = read each newly created file once on initial close (up to
+      //         max_scan_bytes) regardless of extension and run scanners.
       "inspect_new_file_contents": true,
 
       // Watch in-place modifications to existing files (close-after-write events).
@@ -84,10 +85,10 @@ Controls **content inspection of newly created or moved-in files**:
 
 | Value | Behavior |
 |---|---|
-| `false` (default) | Filename/extension alerts only for new/moved-in files. `shell.php`, `x.php.jpg`, `.user.ini` trigger `filename_match`, but `photo.jpg` containing hidden `<?php … ?>` is **not** inspected. |
-| `true` | On every newly created or moved-in file, read it once (up to `max_scan_bytes`) regardless of extension, compute SHA-256, sniff magic type, and run configured scanners. Hidden PHP in `photo.jpg` is detected as `php:image_polyglot`. Normal images without findings produce no event. |
+| `false` (default) | Filename/extension alerts only on new/moved-in files, and no content scan on the initial close of newly created files. `shell.php`, `x.php.jpg`, `.user.ini` trigger `filename_match`; `photo.jpg` containing hidden `<?php … ?>` is **not** inspected unless enabled modification inspection applies to moved-in files (see matrix below). |
+| `true` | Each newly created file is read once on initial close, and moved-in files are scanned when the policy applies (up to `max_scan_bytes`) regardless of extension; SHA-256 is computed, magic type sniffed, and configured scanners run. Hidden PHP in `photo.jpg` is detected as `php:image_polyglot`. Normal images without findings produce no event. |
 
-- Created files are scanned on their **initial close** (`IN_CLOSE_WRITE`); moved-in files are scanned immediately on `IN_MOVED_TO`.
+- Created files are scanned on their **initial close** (`IN_CLOSE_WRITE`); moved-in files are scanned immediately on `IN_MOVED_TO` when either new-file or enabled modification inspection is active (see the policy matrix below).
 - Files larger than `max_scan_bytes` are skipped for content scanning (filename alerts still apply).
 - This does not scan existing files at startup or on a schedule.
 
@@ -104,10 +105,10 @@ Controls **whether in-place edits/appends to existing files are noticed**:
 - The initial close of a newly created file is treated as the new-file event, not a modification.
 - A pre-existing file modified after rustwatch starts is caught.
 - Editor “write temp + rename over target” operations generate `IN_MOVED_TO`; those are treated as moved-in files and scanned according to `inspect_new_file_contents` (or modified inspection if enabled).
-- Deletions/metadata-only changes (`chmod`, `chown`) are not watched in v0.4.6.
-- Directory renames within a watched tree rebase mapped watch paths and pending initial-close keys to the current path (no stale old-path alerts; open-file initial closes keep their policy across parent renames).
+- Deletions/metadata-only changes (`chmod`, `chown`) are not watched.
+- Directory renames within a watched tree rebase mapped watch paths; pending initial-close state is keyed by directory descriptor and basename so queued file events survive in-tree parent renames. Unverified paths are withheld and replayed at the verified current path (no stale old-path alerts; the bounded deferred buffer emits `deferred_events_dropped` if overflow drops classification).
 - Populated directories moved in are watched for future events only; existing children are not re-scanned.
-- Configured roots are watched with `IN_MOVE_SELF`; if a configured root is moved or replaced, rustwatch emits a root-specific `coverage_lost` event and exits (non-zero) for supervised restart. Moved-out child directories are retired when their old path identity no longer matches; stale events are ignored and a `coverage_lost` diagnostic is emitted.
+- Configured roots are watched with `IN_MOVE_SELF` and checked before mappings are removed; if a configured root is moved or replaced, missing, or cannot be verified, rustwatch emits a root-specific `coverage_lost` event (`root_moved`, `root_lost`, or `root_lookup_failed`) and exits (non-zero) for supervised restart. Moved-out child subtrees are retired as a unit when their old path identity no longer matches, releasing kernel watches after the last rule leaves; stale events are ignored and a `coverage_lost` diagnostic is emitted. Shared descriptors keep other rules intact.
 - Ancestor-directory replacement above a configured root is not separately monitored; keep upload/watch roots stable or restart rustwatch after deployment and verify coverage with a harmless marker.
 - Coverage degradation emits `coverage_lost` events; see the runbook table in `docs/USAGE.md`.
 
@@ -133,7 +134,7 @@ Controls **content scanning of modified existing files**:
 | `watch[].recursive` | boolean | No | `true` | Watch subdirectories and add watches for new subdirectories |
 | `watch[].match_extensions` | string[] | No | `[]` | Case-insensitive suffix-segment matches; leading dot ignored; stem skipped (so `php.jpg` is not matched, `avatar.php.jpg` is) |
 | `watch[].match_names` | string[] | No | `[]` | Case-insensitive exact filename matches |
-| `watch[].inspect_new_file_contents` | boolean | No | `false` | Content-scan newly created/moved-in files regardless of extension |
+| `watch[].inspect_new_file_contents` | boolean | No | `false` | Content-scan newly created files at initial close and moved-in files per policy matrix, regardless of extension |
 | `watch[].watch_modifications` | boolean | No | `false` | Emit events for in-place modifications of existing files |
 | `watch[].inspect_modified_file_contents` | boolean | No | `false` | Content-scan modified existing files; requires `watch_modifications: true` |
 | `watch[].scanners` | string[] | No | `["php", "python", "shell"]` when content scanning enabled | Content scanner names: `php`, `python`, `shell`; unknown names fail validation |
@@ -264,7 +265,7 @@ All scanners run only when content inspection is enabled, read only files at mos
 
 `magic` is one of the known signatures (`jpeg`, `png`, `gif`, `webp`, `bmp`, `tiff`, `heic`, `pdf`, `elf`, `zip`), `php` when PHP markers are present, `text` for printable text, otherwise `unknown`. HEIC/HEIF requires a valid `ftyp` image brand (`heic`, `heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, `msf1`); generic `isom` containers stay `unknown`.
 
-Heuristics can produce false positives/negatives; tune on your data and keep defense-in-depth. Weak shell evidence is only counted from coherent printable ASCII lines with shell context; Python import/control parsing avoids prose/JavaScript false positives; binary content is never skipped.
+Heuristics can produce false positives/negatives; tune on your data and keep defense-in-depth. Weak shell evidence is counted only from coherent printable ASCII lines with related shell context (JS loops, methods and minified assignments are excluded); Python import/control parsing avoids prose/JavaScript false positives, and weak Python obfuscation requires bounded builtin calls plus related decode/chain evidence; binary content is never skipped.
 
 ### Performance notes
 
@@ -277,7 +278,7 @@ Heuristics can produce false positives/negatives; tune on your data and keep def
 - `filename_match` — a created/moved-in filename matched `match_extensions` or `match_names`.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched `match_extensions`/`match_names` (requires `watch_modifications: true`).
 - `content_match` — a scanner found PHP/Python/shell/polyglot evidence during content inspection of a new, moved-in, or modified file.
-- `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_entry_unreadable`, `directory_watch_failed`, `root_moved`, `root_lost`, `pending_entries_expired`, `pending_limit_reached`, `pending_limit_recovered:<count>`). Global events (`inotify_queue_overflow`, `pending_entries_expired`, recovery) use an empty `path`; root/subtree events carry the affected path. Loss of a configured watch root terminates with an error so a supervisor can restart it.
+- `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_entry_unreadable`, `directory_watch_failed`, `root_moved`, `root_lost`, `root_lookup_failed`, `pending_entries_expired`, `pending_limit_reached`, `pending_limit_recovered:<count>`, `deferred_events_dropped`). Global events (`inotify_queue_overflow`, `pending_entries_expired`, `deferred_events_dropped`, recovery) use an empty `path`; root/subtree events carry the affected path. Loss of a configured watch root (or a root lookup failure) terminates with an error so a supervisor can restart it; the pending expiry summary is emitted once per nonempty sweep even when no entry is inserted.
 - When a path contains non-UTF-8 bytes, events also include `path_bytes_hex` with the raw Unix path bytes (ordinary UTF-8 paths omit the field).
 
 All events are written to `log_file` and optionally posted to `webhook_url` (if enabled and set). Logging flushes the user-space buffer, not `fsync`; recent lines may be lost on OS crash/power loss. Webhook delivery is best effort: the queue holds 256 events, overflow drops webhook copies with a rate-limited warning while JSONL logging continues; a later successful enqueue summarizes dropped copies, and disconnects use a separate warning timer.

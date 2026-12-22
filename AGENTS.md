@@ -19,26 +19,26 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - **Minimal dependencies**: `inotify`, `serde`, `serde_json`, `sha2`, `ureq` (rustls TLS), `url` (endpoint validation), `libc` (`O_NOFOLLOW`/`O_NONBLOCK` flags). Do not add unnecessary crates.
 - **Extensible scanners**: the watcher core emits events, the path matcher checks names/extensions, and content scanners implement the `Scanner` trait and are selected by name from config. Adding a future scanner must only require adding a module, registering it, and enabling it in config.
 - **Per-watch scan switches**:
-  - `inspect_new_file_contents: false` → no content reads for newly created/moved-in files.
-  - `inspect_new_file_contents: true` → after a newly created/moved-in file completes, scan it once regardless of extension (up to `max_scan_bytes`).
+  - `inspect_new_file_contents: false` → no content read on the initial close of newly created files; moved-in files still follow enabled modification inspection (see policy matrix in `docs/CONFIGURATION.md`).
+  - `inspect_new_file_contents: true` → after a newly created file completes initial close (and for moved-in files when the policy applies), scan it once regardless of extension (up to `max_scan_bytes`).
   - `watch_modifications: false` → in-place modifications to existing files are ignored.
   - `watch_modifications: true` → close-after-write modifications of existing files emit `file_modified` for matched filenames; content scanning runs only when `inspect_modified_file_contents: true`.
   - `inspect_modified_file_contents: false` → modification events do not read file contents.
   - `inspect_modified_file_contents: true` → requires `watch_modifications: true`; modified files are scanned once on close-write (up to `max_scan_bytes`).
-- **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE` to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
-- **Bounded/resilient runtime**: content reads open once with `O_NOFOLLOW|O_NONBLOCK`, verify canonical root containment, check regular-file metadata, and read at most `max_scan_bytes + 1`; pending new-file state is capped/TTL-pruned with minute-bounded sweeps, existing-key handling, and rejection/recovery summaries; webhook queue is bounded (`sync_channel` + `try_send`) with full-queue recovery summaries and separate disconnect warnings; JSON parse errors report line/column/class only (no raw values); URL and headers validated at startup without echoing secrets.
-- **Coverage reporting**: directory renames rebase mapped paths and pending initial-close keys to one current path per rule; configured roots use `MOVE_SELF` identity checking and exit with a `coverage_lost`/`root_moved` or `root_lost` diagnostic on loss; moved-out children are retired via inode identity checks; unreadable dirs/entries/overflow emit `coverage_lost`. Populated incoming directories only generate future events (no subtree scan). Ancestor replacement above a root requires deployment restart verification.
+- **No `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` watches**: only `CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF` (MOVE_SELF for root/subtree self-move detection) to avoid IOPS spikes; no startup/full scans; content reads only for enabled inspections after close.
+- **Bounded/resilient runtime**: content reads open once with `O_NOFOLLOW|O_NONBLOCK`, verify canonical root containment, check regular-file metadata, and read at most `max_scan_bytes + 1`; pending new-file state is keyed by directory descriptor and basename, capped/TTL-pruned with minute-bounded sweeps, existing-key handling, independent expiry summaries (`pending_entries_expired` once per nonempty sweep), and rejection/recovery summaries; unresolved file events are withheld until destination identity verifies and bounded (`deferred_events_dropped` on overflow); webhook queue is bounded (`sync_channel` + `try_send`) with full-queue recovery summaries and separate disconnect warnings; JSON parse errors report line/column/class only (no raw values); URL and headers validated at startup without echoing secrets.
+- **Coverage reporting**: directory renames rebase mapped watch paths; pending initial-close identity uses descriptor + basename and queued file events replay only after destination identity validation (no stale old-path alerts); configured roots classify identity before removing mappings and exit with root-specific `coverage_lost` (`root_moved`, `root_lost`, or `root_lookup_failed`) on loss; moved-out child subtrees are retired as a unit via inode identity checks and kernel watches are removed after the last rule leaves (shared descriptors preserve other rules); unreadable dirs/entries/overflow emit `coverage_lost`. Populated incoming directories only generate future events (no subtree scan). Ancestor replacement above a root requires deployment restart verification.
 - **Built-in scanners**: `php`, `python`, and `shell` (default list when `scanners` is empty: `["php", "python", "shell"]`). All scan content regardless of file extension.
   - `php`: `<?php` followed by whitespace/EOF, plausible `<?=` short echo code (reject random binary `<?=` noise), PHAR/`__HALT_COMPILER` stub, PHP embedded in images (image magic + PHP evidence), dangerous PHP tokens/obfuscation chains (base64/gzinflate/rot13/hex/eval etc.).
   - `python`: Python shebangs, import/def/class/control syntax, Python-specific dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `pickle.loads`, `__import__`, etc.), and obfuscation chains (`base64.b64decode`/`bytes.fromhex`/`codecs.decode`/`marshal`/`chr(`/hex escapes combined with `eval`/`exec`/`compile`), plus image-polyglot evidence.
   - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
 - **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.4.6** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.4.6. Log + webhook only.
+- **No short-tag `<?` scanning in v0.4.7** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.4.7. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, or invalid webhook URL.
 
-## Config schema (v0.4.6)
+## Config schema (v0.4.7)
 
 ```json
 {
@@ -65,7 +65,7 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 - `recursive` defaults to `true`.
 - `match_extensions` are matched case-insensitively against suffix segments (leading dot ignored); the leading stem is skipped so `php.jpg` is not an extension match while `avatar.php.jpg` is.
 - `match_names` are matched case-insensitively against the file name.
-- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines with shell-specific syntax (JS `export`/function forms excluded); Python weak imports require validated Python import grammar (Node/JS imports rejected); mixed-language image findings keep scanner-qualified `image_polyglot` labels.
+- `scanners` is optional; when empty and either content-inspection option is enabled, default is `["php", "python", "shell"]`. Unknown names fail validation. Scanner evidence is heuristic; shell weak evidence only comes from coherent printable ASCII lines with related shell-specific syntax (JS `export`/functions/loops/minified assignments excluded; ambiguous method-shaped functions require related shell commands); Python weak imports require validated Python import grammar (Node/JS imports rejected), and weak obfuscation requires bounded Python builtin calls plus related chain evidence; mixed-language image findings keep scanner-qualified `image_polyglot` labels.
 - `webhook_enabled` defaults to `true`; set `false` to disable webhook delivery even if `webhook_url` is set (log-only).
 - `inspect_modified_file_contents: true` requires `watch_modifications: true` (startup validation error otherwise).
 - `webhook_url` (valid HTTP(S) URL with host) and `webhook_headers` (valid HTTP token names/visible values) are validated at startup; without a URL or with `webhook_enabled: false`, alerts go to the JSONL log only. Webhook delivery is best effort; a full 256-slot queue drops webhook copies with a rate-limited warning while JSONL logging continues.
@@ -73,9 +73,9 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
 
 ## Event flow
 
-1. inotify watches directories (`CREATE | MOVED_TO | CLOSE_WRITE`); recursive watch setup adds one watch per directory and dynamically watches new directories.
+1. inotify watches directories (`CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF`); recursive watch setup adds one watch per directory and dynamically watches new directories.
 2. On file create/move-in: check filename via `PathMatcher`; emit `filename_match` event if matched.
-3. If the rule has `inspect_new_file_contents: true`: scan the new/moved-in file once when complete (content, size cap, SHA-256, magic sniff, configured scanners).
+3. If the rule has `inspect_new_file_contents: true`: scan the new file once at initial close and moved-in files per the policy matrix (content, size cap, SHA-256, magic sniff, configured scanners).
 4. On `CLOSE_WRITE` of an existing file when `watch_modifications: true`: emit `file_modified` for matched filenames; if `inspect_modified_file_contents: true`, scan content once.
 5. On scanner findings: emit `content_match` event with finding reasons, size, SHA-256, and magic type (`php` for PHP, image types for polyglot images, `text` for plain Python/shell scripts). Non-UTF-8 paths include optional `path_bytes_hex`; all watcher events use the same path-aware constructor.
 6. Write every emitted event as one JSON line to the log; send the same JSON payload to the webhook worker if configured.

@@ -108,20 +108,31 @@ impl Scanner for PythonScanner {
                 continue;
             }
             // Python function/class definitions end with a colon.
-            if (line.starts_with(b"def ") || line.starts_with(b"class ")) && line.contains(&b':') {
+            if (line.starts_with(b"def ") || line.starts_with(b"class ")) && line.ends_with(b":") {
                 has_def = true;
             }
-            // Exact lowercase Python control keywords at line start.
-            if line.starts_with(b"elif ")
-                || line.starts_with(b"except")
-                || line == b"try:"
-                || line == b"finally:"
-                || line.starts_with(b"return ")
+            // Colon-terminated Python control headers exclude JS blocks.
+            if line.ends_with(b":")
+                && (line.starts_with(b"elif ")
+                    || line == b"try:"
+                    || line == b"finally:"
+                    || line.starts_with(b"if ")
+                    || line.starts_with(b"for ")
+                    || line.starts_with(b"while ")
+                    || line.starts_with(b"with ")
+                    || (line.starts_with(b"except")
+                        && matches!(line.get(6), None | Some(b':') | Some(b' ') | Some(b'\t'))))
+            {
+                has_control = true;
+            }
+            // One-line Python statements reject JS terminators and blocks.
+            if (line.starts_with(b"return ")
                 || line.starts_with(b"yield ")
-                || line.starts_with(b"lambda ")
-                || line.starts_with(b"with ")
                 || line.starts_with(b"raise ")
-                || ((line.starts_with(b"if ") || line.starts_with(b"for ")) && line.ends_with(b":"))
+                || line.starts_with(b"lambda "))
+                && !line.ends_with(b";")
+                && !line.ends_with(b"{")
+                && !line.contains(&b'{')
             {
                 has_control = true;
             }
@@ -168,13 +179,18 @@ impl Scanner for PythonScanner {
             )
         });
 
-        // Obfuscation chain: decode/hex/marshal combined with execution.
+        // Python context helps judge weak whole-file obfuscation signals.
+        let python_context = shebang || has_import || has_def || has_main || has_print;
+        // Obfuscation requires related Python call and decode/chain evidence.
         let has_decode = util::contains_any(&lower, DECODE_PATTERNS);
-        let has_exec = util::contains_any(&lower, EXEC_PATTERNS);
+        let has_exec = EXEC_PATTERNS
+            .iter()
+            .any(|pattern| contains_python_builtin_call(&lower, pattern));
         let hex_escapes = util::hex_escape_count(data);
         let chr_count = util::count_occurrences(&lower, b"chr(", 8);
         let long_b64 = util::longest_base64_run(data) >= 80;
-        let obfuscated = (has_exec && (has_decode || hex_escapes >= 4 || chr_count >= 4))
+        let obfuscated = (has_exec
+            && (has_decode || chr_count >= 4 || (hex_escapes >= 4 && python_context)))
             || (has_decode && long_b64);
 
         // Count independent syntax categories for non-obfuscated scripts.
@@ -227,6 +243,48 @@ impl Scanner for PythonScanner {
         }
         findings
     }
+}
+
+// Return true for a bounded Python builtin call, ignoring JS method names.
+fn contains_python_builtin_call(data: &[u8], pattern: &[u8]) -> bool {
+    // Scan occurrences and require identifier boundary and non-definition shape.
+    let mut offset = 0;
+    while let Some(relative) = util::find(&data[offset..], pattern) {
+        let position = offset + relative;
+        let boundary = position == 0 || {
+            let previous = data[position - 1];
+            !(previous.is_ascii_alphanumeric() || matches!(previous, b'_' | b'$' | b'.'))
+        };
+        let open = position + pattern.len() - 1;
+        if boundary && !is_js_method_definition(&data[open..]) {
+            return true;
+        }
+        offset = position + 1;
+    }
+    false
+}
+
+// Return true when call-shaped text is a JS method/function definition.
+fn is_js_method_definition(open_paren: &[u8]) -> bool {
+    // Match balanced parentheses and check whether a block brace follows.
+    let mut depth = 0u32;
+    for (index, byte) in open_paren.iter().enumerate() {
+        match *byte {
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let mut next = index + 1;
+                    while next < open_paren.len() && open_paren[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    return open_paren.get(next) == Some(&b'{');
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // Return true for a valid Python import/from-import line, rejecting JS/prose.
@@ -440,6 +498,22 @@ mod tests {
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         jpeg.extend_from_slice(b"print hello");
         assert!(scan(&jpeg).is_empty());
+        // JS regex methods, class methods and string escapes are not Python chains.
+        assert!(scan(
+            b"var re=/([^=?#&]+)=?([^&]*)/g;\nwhile ((m=re.exec(s))!==null){}\nconst x=\"\\x41\\x42\\x43\\x44\";\n"
+        )
+        .is_empty());
+        assert!(scan(
+            b"class A {\n  exec(s) {\n    return /x/.compile() && eval(\"\\x41\\x42\\x43\\x44\");\n  }\n}\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn keeps_python_hex_chain_with_python_context() {
+        // Python context still allows hex escapes paired with exec/eval.
+        let codes = scan(b"import os\nexec(\"\\x41\\x42\\x43\\x44\")\n");
+        assert!(codes.contains(&"python_obfuscated".to_string()));
     }
 
     #[test]
