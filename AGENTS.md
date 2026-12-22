@@ -32,14 +32,14 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   - `php`: `<?php` followed by whitespace/EOF, plausible `<?=` short echo code (reject random binary `<?=` noise), PHAR/`__HALT_COMPILER` stub, PHP embedded in images (image magic + PHP evidence), dangerous PHP tokens/obfuscation chains (base64/gzinflate/rot13/hex/eval etc.).
   - `python`: Python shebangs, import/def/class/control syntax, Python-specific dangerous APIs (`os.system`, `subprocess.*`, `socket.socket`, `pty.spawn`, `pickle.loads`, `__import__`, etc.), and obfuscation chains (`base64.b64decode`/`bytes.fromhex`/`codecs.decode`/`marshal`/`chr(`/hex escapes combined with `eval`/`exec`/`compile`), plus image-polyglot evidence.
   - `shell`: shell shebangs, shell control syntax, reverse-shell/download/decode pipelines (`/dev/tcp/`, `bash -i`, `nc -e`, `curl|sh`, `base64 -d|sh`, `socat exec:`, `mkfifo`, etc.), command/obfuscation indicators (`$IFS`, `printf` hex + pipe, `eval` substitution), plus image-polyglot evidence.
-  - `elf` (opt-in only): files starting with `7F 45 4C 46` emit one `elf:binary_detected` finding with `magic: "elf"` regardless of filename, extension, class byte, or execute permission; signature match only, not proof of intent or execution.
+  - `elf` (opt-in only): files starting with `7F 45 4C 46` emit one `elf:binary_detected` finding with `magic: "elf"` regardless of filename, extension, class byte, or execute permission; an ELF finding selects `elf` magic even when another signature overlaps, while the shared classifier stays unchanged for non-ELF events; signature match only, not proof of intent or execution.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
 - **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.5.1** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.5.1. Log + webhook only.
+- **No short-tag `<?` scanning in v0.5.2** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.5.2. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, invalid webhook URL, or unknown `webhook_format`.
 
-## Config schema (v0.5.1)
+## Config schema (v0.5.2)
 
 ```json
 {

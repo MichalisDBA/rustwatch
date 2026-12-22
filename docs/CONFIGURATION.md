@@ -269,7 +269,7 @@ All scanners run only when content inspection is enabled, read only files at mos
 
 ### `elf`
 
-- Optional opt-in scanner: files beginning with the ELF signature `7F 45 4C 46` emit one `elf:binary_detected` finding through the normal `content_match` event, with `magic: "elf"`.
+- Optional opt-in scanner: files beginning with the ELF signature `7F 45 4C 46` emit one `elf:binary_detected` finding through the normal `content_match` event, with `magic: "elf"`. If a file also matches another signature (for example an overlapping `ftypheic` brand), an ELF finding still reports `magic: "elf"`; other events keep the shared classifier behavior.
 - Detection depends only on the inspected bytes, not filename, extension, architecture/class byte, or execute permission; it applies to executables, shared libraries, extensionless files, and ELF-prefixed content inside other names.
 - Signature match only: ELF object files, core dumps, or truncated headers can also match; it does not establish malicious intent or successful execution. File size limits and content-scan policy switches apply normally.
 
@@ -289,7 +289,7 @@ Heuristics can produce false positives/negatives; tune on your data and keep def
 
 - `filename_match` — a created/moved-in filename matched `match_extensions` or `match_names`.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched `match_extensions`/`match_names` (requires `watch_modifications: true`).
-- `content_match` — a scanner found PHP/Python/shell/polyglot evidence during content inspection of a new, moved-in, or modified file.
+- `content_match` — a scanner found PHP/Python/shell/polyglot evidence or an optional ELF finding (`elf:binary_detected`, `magic: "elf"`) during content inspection of a new, moved-in, or modified file.
 - `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_entry_unreadable`, `directory_watch_failed`, `root_moved`, `root_lost`, `root_lookup_failed`, `pending_entries_expired`, `pending_limit_reached`, `pending_limit_recovered:<count>`, `deferred_events_dropped`). Global events (`inotify_queue_overflow`, `pending_entries_expired`, `deferred_events_dropped`, recovery) use an empty `path`; root/subtree events carry the affected path. Loss of a configured watch root (or a root lookup failure) terminates with an error so a supervisor can restart it; the pending expiry summary is emitted once per nonempty sweep even when no entry is inserted.
 - When a path contains non-UTF-8 bytes, events also include `path_bytes_hex` with the raw Unix path bytes (ordinary UTF-8 paths omit the field).
 

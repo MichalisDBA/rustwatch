@@ -1,11 +1,11 @@
 # rustwatch
 
-Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created, moved-in, or modified files for embedded PHP, Python, or shell code/polyglot payloads, writes JSONL events, and sends generic webhook alerts.
+Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created, moved-in, or modified files for embedded PHP, Python, or shell code/polyglot payloads (and optional ELF signatures), writes JSONL events, and sends generic webhook alerts.
 
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.5.1`
+**Current version:** `0.5.2`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -44,14 +44,14 @@ cargo build --release
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.5.1
+# rustwatch 0.5.2
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.5.1-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.5.1-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -122,7 +122,7 @@ Events are written to `log_file` and posted to `webhook_url` as JSON:
 Event types:
 - `filename_match` — created/moved-in filename matched an extension or exact name.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched an extension or exact name.
-- `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence in a new, moved-in, or modified file. `magic` is `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
+- `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence, or an optional ELF finding (`elf:binary_detected`), in a new, moved-in, or modified file. `magic` is `elf` for ELF findings, `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
 - `coverage_lost` — watch coverage degraded (inotify queue overflow, invalidated/moved subdirectory, unreadable directory/entry, root move/loss/lookup failure, pending-state expiry/limit, deferred-event overflow). A moved/replaced, lost, or unverifiable configured watch root emits `root_moved`/`root_lost`/`root_lookup_failed` and exits non-zero for supervised restart.
 - Policy: new files are inspected at initial close when `inspect_new_file_contents` is on; moved-in files when either new-file or enabled modification inspection is on; later edits require both modification switches. Directory renames preserve queued file state to the verified current path. See `docs/CONFIGURATION.md`.
 
@@ -162,6 +162,7 @@ src/webhook.rs       background webhook worker
 src/watcher.rs       inotify watcher event loop
 src/scanner/mod.rs   Scanner trait + registry
 src/scanner/magic.rs magic-byte sniffing
+src/scanner/elf.rs   optional opt-in ELF signature scanner
 src/scanner/php.rs   built-in PHP/polyglot scanner
 src/scanner/python.rs built-in Python/polyglot scanner
 src/scanner/shell.rs built-in shell/polyglot scanner

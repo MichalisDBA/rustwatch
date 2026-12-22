@@ -1186,7 +1186,7 @@ impl Watcher {
         if findings.is_empty() {
             return;
         }
-        // Emit content findings with hash and sniffed magic type.
+        // Emit content findings with hash and ELF-aware magic type.
         let reasons = findings.iter().map(|finding| finding.label()).collect();
         let event = new_event_for_path(
             "content_match",
@@ -1194,7 +1194,7 @@ impl Watcher {
             reasons,
             Some(data.len() as u64),
             Some(sha256_hex(&data)),
-            Some(magic::sniff(&data).to_string()),
+            Some(event_magic(&findings, &data)),
         );
         self.emit(event);
     }
@@ -1207,6 +1207,16 @@ impl Watcher {
         }
         // Webhook delivery is asynchronous and optional.
         self.alerts.send(event);
+    }
+}
+
+// Choose content-event magic, preferring ELF when the ELF scanner matched.
+fn event_magic(findings: &[crate::scanner::Finding], data: &[u8]) -> String {
+    // Overlapping signatures still report elf for any ELF finding.
+    if findings.iter().any(|finding| finding.scanner == "elf") {
+        "elf".to_string()
+    } else {
+        magic::sniff(data).to_string()
     }
 }
 
@@ -2432,6 +2442,23 @@ mod tests {
             .expect("poll timeout");
         assert!(matches!(outcome, WaitOutcome::TimedOut));
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn elf_finding_forces_elf_magic_for_overlapping_signatures() {
+        // Synthetic ELF prefix also matches HEIC brand; shared sniff stays unchanged.
+        let data = b"\x7fELFftypheic";
+        assert_eq!(magic::sniff(data), "heic");
+        let ctx = FileContext {
+            path: PathBuf::from("/x/overlap"),
+            size: data.len() as u64,
+        };
+        // ELF enabled: scanner reports ELF and event magic becomes elf.
+        let elf_findings = scanner::scan_files(&["elf".to_string()], &ctx, data).expect("elf scan");
+        assert_eq!(event_magic(&elf_findings, data), "elf");
+        // ELF disabled defaults: original behavior stays quiet for this fixture.
+        let default_findings = scanner::scan_files(&[], &ctx, data).expect("default scan");
+        assert!(default_findings.is_empty());
     }
 
     #[test]

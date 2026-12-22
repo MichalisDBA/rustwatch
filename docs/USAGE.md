@@ -44,10 +44,10 @@ ldd --version | head -n 1
 ### Quick run (after extraction)
 
 ```bash
-tar -xzf rustwatch-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.5.1
+tar -xzf rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.5.2
 ./rustwatch --version
-# rustwatch 0.5.1
+# rustwatch 0.5.2
 
 # Validate and run with your JSON config
 ./rustwatch --config /path/to/config.json --check-config
@@ -109,11 +109,11 @@ Each release `.tar.gz` contains:
 
 ```bash
 # Verify checksum
-sha256sum -c rustwatch-v0.5.1-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256
 
 # Extract
-tar -xzf rustwatch-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.5.1
+tar -xzf rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.5.2
 
 # Confirm binary and version
 ./rustwatch --version
@@ -128,7 +128,7 @@ sudo install -m 0755 rustwatch /usr/local/bin/rustwatch
 The tarball includes the full source so you can build on a fresh machine even if the bundled binary does not match its glibc/musl environment:
 
 ```bash
-cd rustwatch-v0.5.1
+cd rustwatch-v0.5.2
 cargo test --locked
 cargo build --release --locked
 ./target/release/rustwatch --version

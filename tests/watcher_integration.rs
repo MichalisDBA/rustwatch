@@ -954,6 +954,8 @@ fn detects_elf_samples_with_optional_scanner_and_preserves_fields() {
     fs::write(&ordinary, b"ordinary text").expect("write ordinary");
     let mixed = watched.join("mixed.php");
     fs::write(&mixed, b"\x7fELF<?php ").expect("write mixed");
+    let overlap = watched.join("overlap");
+    fs::write(&overlap, b"\x7fELFftypheic").expect("write overlap");
 
     // Wait for all expected content events to arrive.
     assert!(wait_until(Duration::from_secs(5), || {
@@ -969,7 +971,7 @@ fn detects_elf_samples_with_optional_scanner_and_preserves_fields() {
                 .iter()
                 .any(|event| event["event"] == "content_match" && event["path"] == pstr(path))
         };
-        samples.iter().all(|path| has(path)) && has(&mixed) && !has(&ordinary)
+        samples.iter().all(|path| has(path)) && has(&mixed) && has(&overlap) && !has(&ordinary)
     }));
     thread::sleep(Duration::from_millis(100));
     drop(guard);
@@ -1006,8 +1008,19 @@ fn detects_elf_samples_with_optional_scanner_and_preserves_fields() {
         .filter(|event| event["event"] == "content_match" && event["path"] == pstr(&mixed))
         .collect();
     assert_eq!(mixed_hits.len(), 1);
+    assert_eq!(mixed_hits[0]["magic"], "elf");
     let reasons = mixed_hits[0]["reasons"].as_array().expect("reasons");
     assert!(reasons.iter().any(|reason| reason == "php:php_open_tag"));
     assert!(reasons.iter().any(|reason| reason == "elf:binary_detected"));
+    let overlap_hits: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["event"] == "content_match" && event["path"] == pstr(&overlap))
+        .collect();
+    assert_eq!(overlap_hits.len(), 1);
+    assert_eq!(
+        overlap_hits[0]["reasons"],
+        serde_json::json!(["elf:binary_detected"])
+    );
+    assert_eq!(overlap_hits[0]["magic"], "elf");
     fs::remove_dir_all(root).ok();
 }
