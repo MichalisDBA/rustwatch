@@ -121,6 +121,7 @@ src/scanner/php.rs   built-in PHP/polyglot scanner
 src/scanner/python.rs built-in Python/polyglot scanner
 src/scanner/shell.rs built-in shell/polyglot scanner
 src/scanner/util.rs  shared byte-scan helpers
+docs/GUIDE.md        description, usage, build-from-scratch and verification guide
 docs/USAGE.md        runtime requirements, per-distro notes, usage and ops guide
 docs/CONFIGURATION.md annotated config reference for all options
 scripts/release.sh   release build and source+binary tarball packaging

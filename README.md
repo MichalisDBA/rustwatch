@@ -2,6 +2,7 @@
 
 Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filters filenames/extensions, optionally content-scans newly created, moved-in, or modified files for embedded PHP, Python, or shell code/polyglot payloads (and optional ELF signatures), writes JSONL events, and sends generic webhook alerts.
 
+**Complete description, usage, and build-from-scratch guide:** [`docs/GUIDE.md`](docs/GUIDE.md)
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
@@ -11,8 +12,50 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 - One JSON config file
 - No hardcoded paths
 - No external tools (no YARA, ClamAV, libmagic, scripts)
-- Webhook-only alerting
+- Webhook-only alerting (generic JSON, custom headers, optional Discord format)
 - Extensible content-scanner trait
+- Optional ELF signature scanner
+
+## What rustwatch is
+
+`rustwatch` is a lightweight Linux upload/file watcher for server administration. It watches configured directories with inotify, checks filenames/extensions, optionally scans completed files with built-in static content scanners, writes JSONL events, and sends optional webhook alerts.
+
+It is useful for monitoring upload directories for:
+
+- Uploaded `.php`/`.phtml`/`.phar`/`.inc` or script-like filenames.
+- Special web-server configuration filenames such as `.user.ini` or `.htaccess`.
+- Disguised PHP, Python, or shell content hidden in images or files with ordinary extensions.
+- Extensionless scripts or suspicious content introduced during upload and edits.
+- Optional ELF-prefixed binaries dropped into watched directories.
+- Coverage gaps such as watch invalidation, directory/root loss, queue overflow, or rename resolution timeouts.
+
+## What rustwatch is not
+
+- **Not an antivirus or EDR product.** Scanner findings are heuristic signals, not proof of compromise or execution.
+- **Not a sandbox or execution engine.** It never runs, loads, repairs, or decodes uploaded files.
+- **Not a replacement for web-server security.** Keep upload restrictions, PHP execution controls, permissions, WAF/IDS, backups, and monitoring.
+- **Not an auto-remediation tool.** It logs and sends webhooks only; it never deletes, quarantines, moves, or blocks files.
+- **Not a full filesystem scanner.** It does not scan existing files at startup or perform periodic whole-tree scans; it reacts to inotify events.
+- **Not a durable alert queue.** Webhook delivery is best-effort with a bounded in-memory queue and no retry/spool; the JSONL log is the durable record.
+- **Not a catch-all malware detector.** Heavy obfuscation/encryption can evade static byte heuristics, and the ELF scanner only checks the four-byte ELF prefix at offset zero.
+
+## How it works
+
+1. inotify watches configured directories with `CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF` (no `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` polling loops).
+2. Filename matching emits `filename_match` for configured extensions/names.
+3. When content inspection is enabled, completed new/moved-in/modified files are read once with a bounded, symlink-safe read up to `max_scan_bytes` (default 8 MiB).
+4. Built-in static scanners (`php`, `python`, `shell`, plus optional opt-in `elf`) emit `content_match` with reasons, size, SHA-256, and magic type.
+5. Events are appended as JSONL to `log_file` and optionally sent to a webhook (generic JSON or Discord format, with optional headers/auth).
+6. Directory renames, pending initial closes, moved-out subtrees, root loss, queue overflow, and deferred events are handled with bounded state and coverage-loss diagnostics.
+
+## How it can help
+
+- Catch suspicious uploads quickly without installing a heavy agent or external scanner.
+- Detect content-based payloads even when attackers omit or fake file extensions.
+- Keep a searchable JSONL audit trail with SHA-256 and reason labels.
+- Send alerts to generic HTTP endpoints, API-key/bearer/basic-auth endpoints, or Discord.
+- Run with one binary and one config on a Linux web server with minimal dependencies.
+- Surface coverage failures early so the watcher can be restarted under supervision.
 
 ## Requirements
 
@@ -31,20 +74,27 @@ cargo --version
 ## Compile from scratch
 
 ```bash
-# 1. Clone/enter the repository
+# 1. Clone and enter the repository
+git clone https://github.com/MichalisDBA/rustwatch.git
 cd rustwatch
 
 # 2. Run unit tests, formatting, and lint checks
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 
 # 3. Build the optimized release binary
-cargo build --release
+cargo build --release --locked
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
 # rustwatch 0.5.2
+
+./target/release/rustwatch --list-scanners
+# php
+# python
+# shell
+# elf
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
@@ -57,6 +107,8 @@ cargo build --release
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
 
 On a completely fresh machine with no Rust installed, the `rustup` commands above are the only prerequisites. No system libraries are required beyond a C compiler/linker for the bundled Rust TLS dependency build (`gcc`, `make`, `perl` are typically already present on Linux).
+
+See [`docs/GUIDE.md`](docs/GUIDE.md) for the complete step-by-step build-from-scratch, checksum verification, tarball rebuild, smoke test, systemd, and troubleshooting guide.
 
 ## Usage
 
@@ -168,6 +220,7 @@ src/scanner/python.rs built-in Python/polyglot scanner
 src/scanner/shell.rs built-in shell/polyglot scanner
 src/scanner/util.rs  shared scanner helpers
 scripts/release.sh   build + test + source/binary tarball packaging
+docs/GUIDE.md        full description, usage, build-from-scratch and verification guide
 docs/USAGE.md        running the binary, per-distro requirements, config, operations
 docs/CONFIGURATION.md annotated config reference
 tests/               watcher and webhook integration tests

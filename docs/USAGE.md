@@ -1,6 +1,8 @@
 # rustwatch — Running the Binary, Usage & Requirements
 
-`rustwatch` is a lightweight Linux file/directory watcher. It watches configured paths with inotify, alerts on PHP-like filenames/extensions, optionally scans newly created files for embedded PHP/polyglot payloads, writes JSONL events, and posts generic webhook alerts.
+`rustwatch` is a lightweight Linux file/directory watcher. It watches configured paths with inotify, alerts on PHP-like filenames/extensions, optionally scans newly created files for embedded PHP/polyglot payloads (and optional ELF signatures), writes JSONL events, and posts generic webhook alerts.
+
+For the complete project description, usage walkthrough, and detailed build-from-scratch/verification guide, see [`GUIDE.md`](GUIDE.md).
 
 ## 1. Requirements to run the binary
 
@@ -137,12 +139,13 @@ cargo build --release --locked
 ## 3. Compile from source (from scratch)
 
 ```bash
-# 1. Enter the repository or extracted release directory
+# 1. Clone and enter the repository (or extract the release directory)
+git clone https://github.com/MichalisDBA/rustwatch.git
 cd rustwatch
 
 # 2. Format, lint, test
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
 # 3. Build optimized release binary
@@ -156,6 +159,8 @@ cargo build --release --locked
 #   rustwatch-v<version>-<target>.tar.gz
 #   rustwatch-v<version>-<target>.sha256
 ```
+
+For detailed fresh-machine steps, dependency installation, checksum verification, tarball rebuild verification, smoke tests, and troubleshooting, see [`GUIDE.md`](GUIDE.md).
 
 ## 4. Configuration
 
