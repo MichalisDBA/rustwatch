@@ -918,10 +918,18 @@ fn is_python_from_import(masked: &[u8], import_start: usize) -> bool {
         .map(|position| position + 1)
         .unwrap_or(0);
     let prefix = trim_ws_slice(&masked[line_start..import_start]);
-    let Some(rest) = prefix.strip_prefix(b"from ") else {
+    let Some(rest) = prefix.strip_prefix(b"from") else {
         return false;
     };
-    let module = trim_ws_slice(rest);
+    // Require one or more spaces or tabs after the exact keyword.
+    let mut separator = 0;
+    while separator < rest.len() && matches!(rest[separator], b' ' | b'\t') {
+        separator += 1;
+    }
+    if separator == 0 {
+        return false;
+    }
+    let module = trim_ws_slice(&rest[separator..]);
     !module.is_empty()
         && module
             .iter()
@@ -1553,6 +1561,8 @@ mod tests {
         // CSS @import and Python from-import lists are not JavaScript modules.
         assert!(scan(b"@import \"theme.css\";").is_empty());
         assert!(scan(b"from pathlib import (Path, PurePath)\n").is_empty());
+        assert!(scan(b"from\tpathlib import (Path, PurePath)\n").is_empty());
+        assert!(scan(b"from \t pathlib import (Path, PurePath)\n").is_empty());
         assert_eq!(scan(b"import \"./local.js\";"), vec!["code_detected"]);
         assert_eq!(scan(b"import(\"./dynamic.js\")"), vec!["code_detected"]);
         // jQuery's lone dollar callback parameter remains valid JavaScript.
