@@ -174,19 +174,19 @@ Distribution package commands are listed in [`USAGE.md`](USAGE.md).
 
 Download the release assets from GitHub Releases:
 
-- `rustwatch-v0.5.3-x86_64-unknown-linux-gnu`
-- `rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz`
-- `rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256`
+- `rustwatch-v0.5.4-x86_64-unknown-linux-gnu`
+- `rustwatch-v0.5.4-x86_64-unknown-linux-gnu.tar.gz`
+- `rustwatch-v0.5.4-x86_64-unknown-linux-gnu.sha256`
 
 Verify, extract, and test:
 
 ```bash
-sha256sum -c rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.5.4-x86_64-unknown-linux-gnu.sha256
 
-tar -xzf rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.5.3
+tar -xzf rustwatch-v0.5.4-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.5.4
 ./rustwatch --version
-# rustwatch 0.5.3
+# rustwatch 0.5.4
 
 ./rustwatch --list-scanners
 # php
@@ -392,7 +392,7 @@ All tests should pass with `0 failed`.
 ```bash
 cargo build --release --locked
 ./target/release/rustwatch --version
-# rustwatch 0.5.3
+# rustwatch 0.5.4
 
 ./target/release/rustwatch --list-scanners
 # php
@@ -447,9 +447,9 @@ Expected: the log contains a `filename_match` event and a `content_match` event 
 This runs formatting, Clippy, tests, and the locked release build, then creates under `dist/` (ignored by git):
 
 ```text
-dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu
-dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
-dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
+dist/rustwatch-v0.5.4-x86_64-unknown-linux-gnu
+dist/rustwatch-v0.5.4-x86_64-unknown-linux-gnu.tar.gz
+dist/rustwatch-v0.5.4-x86_64-unknown-linux-gnu.sha256
 ```
 
 The tarball contains both the compiled binary and the complete source tree so it can be copied to another machine and rebuilt.
@@ -458,12 +458,12 @@ The tarball contains both the compiled binary and the complete source tree so it
 
 ```bash
 cd dist
-sha256sum -c rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.5.4-x86_64-unknown-linux-gnu.sha256
 
 rm -rf /tmp/rustwatch-rebuild
 mkdir -p /tmp/rustwatch-rebuild
-tar -xzf rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz -C /tmp/rustwatch-rebuild
-cd /tmp/rustwatch-rebuild/rustwatch-v0.5.3
+tar -xzf rustwatch-v0.5.4-x86_64-unknown-linux-gnu.tar.gz -C /tmp/rustwatch-rebuild
+cd /tmp/rustwatch-rebuild/rustwatch-v0.5.4
 
 ./rustwatch --version
 cargo test --locked
@@ -471,7 +471,7 @@ cargo build --release --locked
 ./target/release/rustwatch --version
 ```
 
-Both `--version` calls should print `rustwatch 0.5.3`.
+Both `--version` calls should print `rustwatch 0.5.4`.
 
 ### Step 9 — Check inotify availability
 

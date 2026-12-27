@@ -37,11 +37,11 @@ Deliverable: **one binary + one JSON config file**. No web UI, no database, no d
   - `javascript` (opt-in only): static bounded heuristics detect ordinary/minified JS (`javascript:code_detected`: distinctive calls, declarations with values, functions/arrows/IIFE, modules/Node shebang, inline HTML/SVG scripts and event attributes), likely obfuscation (`javascript:obfuscated`: eval/Function with nested decoders or escaped strings, repeated `_0x` hex identifiers with string arrays and indexed reads), and raster image polyglots (`javascript:image_polyglot`). Strings/comments/prose/JSON/data script blocks are ignored; normal bundles can trigger code alerts; never executes/decodes JS.
   - All static byte heuristics only — never execute or decode payloads; bounded by `max_scan_bytes`; no external rules/tools.
 - **Magic sniffing**: known image/file signatures (HEIC/HEIF only for valid `ftyp` image brands, not generic `isom`); fallback `"php"` when PHP markers are present, `"text"` for printable text, else `"unknown"`.
-- **No short-tag `<?` scanning in v0.5.3** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
-- **No auto-quarantine/delete** in v0.5.3. Log + webhook only.
+- **No short-tag `<?` scanning in v0.5.4** (`short_open_tag` is off on the server; `<?=` is always detected). Keep the trait extensible for future options.
+- **No auto-quarantine/delete** in v0.5.4. Log + webhook only.
 - **Config validation**: fail at startup on invalid JSON, unknown fields, unknown scanner names, missing directories, empty watch list, invalid `max_scan_bytes`, invalid webhook URL, or unknown `webhook_format`.
 
-## Config schema (v0.5.3)
+## Config schema (v0.5.4)
 
 ```json
 {

@@ -658,15 +658,21 @@ fn valid_js_params(data: &[u8]) -> bool {
     true
 }
 
-// Validate one parameter part, rejecting PHP-style variable syntax.
+// Validate one parameter part, allowing jQuery's lone `$` but not PHP vars.
 fn valid_param_part(data: &[u8]) -> bool {
     // Trim and reject empty or PHP-shell marker characters.
     let mut part = trim_ws_slice(data);
-    if part.is_empty() || part.contains(&b'$') || part.contains(&b'&') {
+    if part.is_empty() || part.contains(&b'&') {
+        return false;
+    }
+    if part.contains(&b'$') && part != b"$" {
         return false;
     }
     if let Some(rest) = part.strip_prefix(b"...") {
         part = trim_ws_slice(rest);
+    }
+    if part == b"$" {
+        return true;
     }
     let Some(&first) = part.first() else {
         return false;
@@ -847,6 +853,12 @@ fn has_module_syntax(masked: &[u8]) -> bool {
             }
             let word = &masked[start..index];
             if word == b"import" {
+                let before = skip_ws_back(masked, start);
+                // Ignore CSS `@import` rules and Python `from ... import` lists.
+                let css_at_rule = before > 0 && masked[before - 1] == b'@';
+                if css_at_rule || is_python_from_import(masked, start) {
+                    continue;
+                }
                 let after = skip_ws(masked, index);
                 if masked.get(after) == Some(&b'(')
                     && find_matching_window(masked, after, b'(', b')', CALL_WINDOW).is_some()
@@ -895,6 +907,25 @@ fn has_module_syntax(masked: &[u8]) -> bool {
         }
     }
     false
+}
+
+// Detect a Python `from <module> import` statement before an import token.
+fn is_python_from_import(masked: &[u8], import_start: usize) -> bool {
+    // Inspect the trimmed local statement prefix on the same line.
+    let line_start = masked[..import_start]
+        .iter()
+        .rposition(|&byte| matches!(byte, b'\n' | b'\r'))
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    let prefix = trim_ws_slice(&masked[line_start..import_start]);
+    let Some(rest) = prefix.strip_prefix(b"from ") else {
+        return false;
+    };
+    let module = trim_ws_slice(rest);
+    !module.is_empty()
+        && module
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
 }
 
 // Detect a Node.js shebang on the first line.
@@ -954,7 +985,7 @@ fn detect_encoded_eval(data: &[u8], masked: &[u8]) -> EvalEvidence {
             {
                 evidence.pair = true;
             }
-            if quoted_string_has_escapes(raw_arg) {
+            if quoted_string_has_escapes(raw_arg, masked_arg) {
                 evidence.escaped_string = true;
             }
         } else {
@@ -983,50 +1014,59 @@ fn call_exists(data: &[u8], parts: &[&[u8]]) -> bool {
     false
 }
 
-// Count at least four \xNN or \uNNNN escapes inside quoted strings.
-fn quoted_string_has_escapes(data: &[u8]) -> bool {
-    // Scan raw argument bytes for quoted strings containing four valid escapes.
+// Count at least four \xNN or \uNNNN escapes inside real quoted strings.
+fn quoted_string_has_escapes(raw: &[u8], masked: &[u8]) -> bool {
+    // Use the comment/string mask to find real quote delimiters only.
+    let len = raw.len().min(masked.len());
     let mut index = 0;
-    while index < data.len() {
-        let quote = data[index];
+    while index < len {
+        let quote = masked[index];
         if !matches!(quote, b'"' | b'\'' | b'`') {
             index += 1;
             continue;
         }
-        index += 1;
-        let mut count = 0;
-        while index < data.len() {
-            if data[index] == b'\\' {
-                if index + 3 < data.len()
-                    && matches!(data[index + 1], b'x' | b'X')
-                    && data[index + 2].is_ascii_hexdigit()
-                    && data[index + 3].is_ascii_hexdigit()
-                {
-                    count += 1;
-                    index += 4;
-                } else if index + 5 < data.len()
-                    && data[index + 1] == b'u'
-                    && data[index + 2..index + 6]
-                        .iter()
-                        .all(|byte| byte.is_ascii_hexdigit())
-                {
-                    count += 1;
-                    index += 6;
-                } else {
-                    index += 2;
-                }
-                if count >= 4 {
-                    return true;
-                }
-                continue;
+        let start = index + 1;
+        let mut end = start;
+        while end < len && masked[end] != quote {
+            end += 1;
+        }
+        if has_four_escapes(&raw[start..end]) {
+            return true;
+        }
+        index = if end < len { end + 1 } else { len };
+    }
+    false
+}
+
+// Check a raw string body for four valid JavaScript escape sequences.
+fn has_four_escapes(data: &[u8]) -> bool {
+    // Count \xNN or \uNNNN escapes while skipping other escapes.
+    let mut count = 0;
+    let mut index = 0;
+    while index < data.len() {
+        if data[index] == b'\\' {
+            if index + 3 < data.len()
+                && matches!(data[index + 1], b'x' | b'X')
+                && data[index + 2].is_ascii_hexdigit()
+                && data[index + 3].is_ascii_hexdigit()
+            {
+                count += 1;
+                index += 4;
+            } else if index + 5 < data.len()
+                && data[index + 1] == b'u'
+                && data[index + 2..index + 6]
+                    .iter()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                count += 1;
+                index += 6;
+            } else {
+                index += 2;
             }
-            if data[index] == quote {
-                index += 1;
-                break;
+            if count >= 4 {
+                return true;
             }
-            if data[index] == b'\n' && quote != b'`' {
-                break;
-            }
+        } else {
             index += 1;
         }
     }
@@ -1036,15 +1076,54 @@ fn quoted_string_has_escapes(data: &[u8]) -> bool {
 // Check whether an identifier has the `_0x` plus four hex digits form.
 fn is_hex_obf_identifier(identifier: &[u8]) -> bool {
     // Require exact prefix and at least four hexadecimal suffix characters.
-    identifier.len() >= 6
+    identifier.len() >= 7
         && identifier.starts_with(b"_0x")
         && identifier[3..].iter().all(|byte| byte.is_ascii_hexdigit())
 }
 
+// Active local evidence window for one _0x array declaration.
+struct HexStat {
+    window_end: usize,
+    count: u32,
+    reads: u32,
+}
+
+// Check for a real indexed read, excluding assignment targets and updates.
+fn is_indexed_read(masked: &[u8], after: usize, window_end: usize) -> bool {
+    // Require a complete bracket expression within the local evidence window.
+    let open = skip_ws(masked, after);
+    if masked.get(open) != Some(&b'[') || window_end <= open {
+        return false;
+    }
+    let Some(close) = find_matching_window(masked, open, b'[', b']', window_end - open) else {
+        return false;
+    };
+    let next = skip_ws(masked, close + 1);
+    let Some(&first) = masked.get(next) else {
+        return true;
+    };
+    // Plain and compound assignments write without counting as reads.
+    if first == b'=' && !matches!(masked.get(next + 1), Some(b'=') | Some(b'>')) {
+        return false;
+    }
+    if matches!(first, b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^')
+        && masked.get(next + 1) == Some(&b'=')
+    {
+        return false;
+    }
+    if matches!(
+        (first, masked.get(next + 1)),
+        (b'+', Some(b'+')) | (b'-', Some(b'-'))
+    ) {
+        return false;
+    }
+    true
+}
+
 // Detect repeated `_0x...` identifiers with string arrays and indexed reads.
 fn has_hex_identifier_obfuscation(masked: &[u8]) -> bool {
-    // Count occurrences, indexed reads, and string-array declarations per name.
-    let mut stats: HashMap<&[u8], (u32, u32, bool)> = HashMap::new();
+    // Track declarations and references only inside their 1,024-byte window.
+    let mut active: HashMap<&[u8], HexStat> = HashMap::new();
     let mut index = 0;
     while index < masked.len() {
         if is_ident_start(masked[index]) && (index == 0 || !is_ident_char(masked[index - 1])) {
@@ -1057,34 +1136,53 @@ fn has_hex_identifier_obfuscation(masked: &[u8]) -> bool {
             if !is_hex_obf_identifier(identifier) {
                 continue;
             }
+            active.retain(|_, stat| stat.window_end > start);
             let after = skip_ws(masked, index);
-            let entry = stats.entry(identifier).or_insert((0, 0, false));
-            entry.0 = entry.0.saturating_add(1);
-            if masked.get(after) == Some(&b'[') {
-                entry.1 = entry.1.saturating_add(1);
-            } else if masked.get(after) == Some(&b'=')
+            if masked.get(after) == Some(&b'=')
                 && !matches!(masked.get(after + 1), Some(b'=') | Some(b'>'))
             {
                 let array = skip_ws(masked, after + 1);
                 if masked.get(array) == Some(&b'[') {
-                    if let Some(close) = find_matching_window(masked, array, b'[', b']', OBF_WINDOW)
-                    {
-                        if masked[array + 1..close]
-                            .iter()
-                            .any(|byte| matches!(byte, b'"' | b'\'' | b'`'))
+                    let window_end = (start + OBF_WINDOW).min(masked.len());
+                    if window_end > array {
+                        if let Some(close) =
+                            find_matching_window(masked, array, b'[', b']', window_end - array)
                         {
-                            entry.2 = true;
+                            if masked[array + 1..close]
+                                .iter()
+                                .any(|byte| matches!(byte, b'"' | b'\'' | b'`'))
+                            {
+                                active.insert(
+                                    identifier,
+                                    HexStat {
+                                        window_end,
+                                        count: 1,
+                                        reads: 0,
+                                    },
+                                );
+                                continue;
+                            }
                         }
                     }
+                }
+            }
+            if let Some(stat) = active.get_mut(identifier) {
+                if stat.window_end <= start {
+                    continue;
+                }
+                stat.count = stat.count.saturating_add(1);
+                if is_indexed_read(masked, after, stat.window_end) {
+                    stat.reads = stat.reads.saturating_add(1);
+                }
+                if stat.count >= 3 && stat.reads >= 2 {
+                    return true;
                 }
             }
         } else {
             index += 1;
         }
     }
-    stats
-        .values()
-        .any(|&(count, reads, array)| count >= 3 && reads >= 2 && array)
+    false
 }
 
 // Analyze an HTML/SVG document's script elements and event attributes.
@@ -1448,6 +1546,46 @@ mod tests {
         let mut binary_decl = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00];
         binary_decl.extend_from_slice(b"const x=1;");
         assert!(scan(&binary_decl).is_empty());
+    }
+
+    #[test]
+    fn precision_followups_match_expected_reasons() {
+        // CSS @import and Python from-import lists are not JavaScript modules.
+        assert!(scan(b"@import \"theme.css\";").is_empty());
+        assert!(scan(b"from pathlib import (Path, PurePath)\n").is_empty());
+        assert_eq!(scan(b"import \"./local.js\";"), vec!["code_detected"]);
+        assert_eq!(scan(b"import(\"./dynamic.js\")"), vec!["code_detected"]);
+        // jQuery's lone dollar callback parameter remains valid JavaScript.
+        assert_eq!(
+            scan(b"jQuery(function($){ $.datepicker.regional.en = {}; });"),
+            vec!["code_detected"]
+        );
+        // Three hex digits or distant/write-only references are not obfuscation.
+        assert_eq!(
+            scan(b"const _0xabc=[\"red\",\"blue\"];console.log(_0xabc[0],_0xabc[1])"),
+            vec!["code_detected"]
+        );
+        assert_eq!(
+            scan(b"const _0x1234=[\"red\",\"blue\"];console.log(_0x1234[0],_0x1234[1])"),
+            vec!["code_detected", "obfuscated"]
+        );
+        let mut distant = b"const _0x1234=[\"red\",\"blue\"];".to_vec();
+        distant.extend_from_slice(&b"/*padding*/".repeat(120));
+        distant.extend_from_slice(b"console.log(_0x1234[0],_0x1234[1])");
+        assert_eq!(scan(&distant), vec!["code_detected"]);
+        assert_eq!(
+            scan(b"const _0x1234=[\"red\",\"blue\"];_0x1234[0]=\"green\";_0x1234[1]=\"white\";"),
+            vec!["code_detected"]
+        );
+        // Escapes inside comments cannot count as real string literals.
+        assert_eq!(
+            scan(br#"const n=1; eval(/* "\x31\x32\x33\x34" */ "1")"#),
+            vec!["code_detected"]
+        );
+        assert_eq!(
+            scan(br#"const n=1; eval("\x31\x32\x33\x34")"#),
+            vec!["code_detected", "obfuscated"]
+        );
     }
 
     #[test]
