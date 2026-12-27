@@ -6,7 +6,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.5.4`
+**Current version:** `0.5.5`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -89,7 +89,7 @@ cargo build --release --locked
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.5.4
+# rustwatch 0.5.5
 
 ./target/release/rustwatch --list-scanners
 # php
@@ -101,9 +101,9 @@ cargo build --release --locked
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.5.4-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.5.4-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.5.4-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.5.5-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.5.5-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.5.5-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
