@@ -6,7 +6,7 @@ Lightweight generic Linux file/directory watcher in Rust. It uses inotify, filte
 **Full usage and per-distribution runtime requirements:** [`docs/USAGE.md`](docs/USAGE.md)
 **Annotated config reference:** [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 
-**Current version:** `0.5.2`
+**Current version:** `0.5.3`
 
 - One binary: `rustwatch`
 - One JSON config file
@@ -27,6 +27,7 @@ It is useful for monitoring upload directories for:
 - Disguised PHP, Python, or shell content hidden in images or files with ordinary extensions.
 - Extensionless scripts or suspicious content introduced during upload and edits.
 - Optional ELF-prefixed binaries dropped into watched directories.
+- Optional JavaScript code detection (ordinary/minified code and likely obfuscation) in any inspected file.
 - Coverage gaps such as watch invalidation, directory/root loss, queue overflow, or rename resolution timeouts.
 
 ## What rustwatch is not
@@ -44,7 +45,7 @@ It is useful for monitoring upload directories for:
 1. inotify watches configured directories with `CREATE | MOVED_TO | CLOSE_WRITE | MOVE_SELF` (no `IN_MODIFY`/`IN_OPEN`/`IN_ACCESS` polling loops).
 2. Filename matching emits `filename_match` for configured extensions/names.
 3. When content inspection is enabled, completed new/moved-in/modified files are read once with a bounded, symlink-safe read up to `max_scan_bytes` (default 8 MiB).
-4. Built-in static scanners (`php`, `python`, `shell`, plus optional opt-in `elf`) emit `content_match` with reasons, size, SHA-256, and magic type.
+4. Built-in static scanners (`php`, `python`, `shell`, plus optional opt-in `elf` and `javascript`) emit `content_match` with reasons, size, SHA-256, and magic type.
 5. Events are appended as JSONL to `log_file` and optionally sent to a webhook (generic JSON or Discord format, with optional headers/auth).
 6. Directory renames, pending initial closes, moved-out subtrees, root loss, queue overflow, and deferred events are handled with bounded state and coverage-loss diagnostics.
 
@@ -88,20 +89,21 @@ cargo build --release --locked
 
 # 4. Verify the binary and version
 ./target/release/rustwatch --version
-# rustwatch 0.5.2
+# rustwatch 0.5.3
 
 ./target/release/rustwatch --list-scanners
 # php
 # python
 # shell
 # elf
+# javascript
 
 # 5. Optional: build the release artifacts (binary + source tarball)
 ./scripts/release.sh
 # Creates:
-#   dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu
-#   dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
-#   dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256
+#   dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu
+#   dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
+#   dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
 ```
 
 Each `.tar.gz` contains the compiled `rustwatch` binary **and** the complete source tree (`Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, `docs/`, `scripts/`, `README.md`, `AGENTS.md`, `config.example.json`, `RUST_TOOLCHAIN.txt`), so it can be copied to a fresh machine and rebuilt with `cargo build --release` after installing Rust.
@@ -127,12 +129,12 @@ Example config (`config.example.json`):
     {
       "path": "/path/to/directory",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash", "js", "mjs", "cjs"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell", "elf"]
+      "scanners": ["php", "python", "shell", "elf", "javascript"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -148,7 +150,7 @@ Example config (`config.example.json`):
 - `inspect_new_file_contents`: `false` = no content scan on initial close of newly created files (moved-in files are still scanned when `watch_modifications` + `inspect_modified_file_contents` are enabled); `true` = read and scan each newly created file once on initial close and moved-in file when the policy applies, regardless of extension, up to `max_scan_bytes`.
 - `watch_modifications`: `true` = watch close-after-write changes to existing files; matched filenames emit `file_modified`.
 - `inspect_modified_file_contents`: requires `watch_modifications: true`; when `true`, modified existing files are read and scanned once on close-write (up to `max_scan_bytes`).
-- `scanners` is optional; default is `["php", "python", "shell"]`. The optional `elf` scanner can be enabled explicitly to alert on files starting with the ELF signature (`elf:binary_detected`).
+- `scanners` is optional; default is `["php", "python", "shell"]`. The optional `elf` scanner can be enabled explicitly to alert on files starting with the ELF signature (`elf:binary_detected`). The optional `javascript` scanner reports `javascript:code_detected`, `javascript:obfuscated`, and image-polyglot findings (`javascript:image_polyglot`) regardless of file extension.
 - `webhook_enabled` (default `true`) can disable webhook delivery; `webhook_url` is optional and validated as a complete HTTP(S) URL; without a URL or with webhooks disabled, events go only to the JSONL log. Webhook delivery is best effort with a bounded 256-event queue; overflow drops webhook copies with a rate-limited warning while JSONL logging continues.
 - `webhook_headers` is optional custom header map for the webhook POST.
 - `webhook_format` is optional: `"generic"` (default) sends the raw event JSON; `"discord"` wraps the event in Discord's `content` payload format (truncated to 2000 characters, mentions disabled).
@@ -174,7 +176,7 @@ Events are written to `log_file` and posted to `webhook_url` as JSON:
 Event types:
 - `filename_match` — created/moved-in filename matched an extension or exact name.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched an extension or exact name.
-- `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence, or an optional ELF finding (`elf:binary_detected`), in a new, moved-in, or modified file. `magic` is `elf` for ELF findings, `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
+- `content_match` — content scanner found PHP/Python/shell/polyglot/dangerous-token evidence, optional ELF (`elf:binary_detected`), or optional JavaScript code/obfuscation findings (`javascript:code_detected`, `javascript:obfuscated`, `javascript:image_polyglot`) in a new, moved-in, or modified file. `magic` is `elf` for ELF findings, `php` for PHP, the image type for image polyglots, `text` for plain text scripts, else `unknown`.
 - `coverage_lost` — watch coverage degraded (inotify queue overflow, invalidated/moved subdirectory, unreadable directory/entry, root move/loss/lookup failure, pending-state expiry/limit, deferred-event overflow). A moved/replaced, lost, or unverifiable configured watch root emits `root_moved`/`root_lost`/`root_lookup_failed` and exits non-zero for supervised restart.
 - Policy: new files are inspected at initial close when `inspect_new_file_contents` is on; moved-in files when either new-file or enabled modification inspection is on; later edits require both modification switches. Directory renames preserve queued file state to the verified current path. See `docs/CONFIGURATION.md`.
 
@@ -215,6 +217,7 @@ src/watcher.rs       inotify watcher event loop
 src/scanner/mod.rs   Scanner trait + registry
 src/scanner/magic.rs magic-byte sniffing
 src/scanner/elf.rs   optional opt-in ELF signature scanner
+src/scanner/javascript.rs optional opt-in JavaScript code/obfuscation scanner
 src/scanner/php.rs   built-in PHP/polyglot scanner
 src/scanner/python.rs built-in Python/polyglot scanner
 src/scanner/shell.rs built-in shell/polyglot scanner

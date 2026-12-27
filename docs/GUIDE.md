@@ -19,7 +19,7 @@ Key properties:
 - **Generic**
   - No hardcoded site paths, domains, or deployment locations. Everything comes from config.
 - **Self-contained scanning**
-  - Built-in static byte scanners for PHP, Python, shell, and optional ELF signatures.
+  - Built-in static byte scanners for PHP, Python, shell, and optional opt-in ELF and JavaScript detection.
   - No YARA, ClamAV, libmagic, external commands, or dynamic plugins.
 - **Bounded runtime behavior**
   - Content reads are capped by `max_scan_bytes` (default 8 MiB).
@@ -92,7 +92,8 @@ Be clear about limits before deploying:
    - **`python`**: Python shebangs, imports/definitions/control syntax, dangerous APIs, obfuscation chains, and Python in images (`python:image_polyglot`).
    - **`shell`**: shell shebangs/syntax, reverse shells/download/decode pipelines, dangerous command tokens, obfuscation, and shell in images (`shell:image_polyglot`).
    - **`elf`** (optional opt-in only): files starting with `7F 45 4C 46` emit `elf:binary_detected` with `magic: "elf"`, independent of filename, extension, class byte, or execute permission.
-   - Default scanner list when omitted/empty: `["php", "python", "shell"]`. Enable `elf` explicitly with `["php", "python", "shell", "elf"]` or `["elf"]`.
+   - **`javascript`** (optional opt-in only): detects ordinary/minified code (`javascript:code_detected`), likely obfuscation (`javascript:obfuscated`), and JavaScript inside raster images (`javascript:image_polyglot`) regardless of extension, including HTML/SVG inline scripts and event attributes. Static bounded heuristics only; never executes or decodes code.
+   - Default scanner list when omitted/empty: `["php", "python", "shell"]`. Enable optional scanners explicitly with e.g. `["php", "python", "shell", "elf", "javascript"]`.
 
 6. **Events and outputs**
    - Every emitted event is appended as one compact JSON line to `log_file`.
@@ -173,25 +174,26 @@ Distribution package commands are listed in [`USAGE.md`](USAGE.md).
 
 Download the release assets from GitHub Releases:
 
-- `rustwatch-v0.5.2-x86_64-unknown-linux-gnu`
-- `rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz`
-- `rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256`
+- `rustwatch-v0.5.3-x86_64-unknown-linux-gnu`
+- `rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz`
+- `rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256`
 
 Verify, extract, and test:
 
 ```bash
-sha256sum -c rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
 
-tar -xzf rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
-cd rustwatch-v0.5.2
+tar -xzf rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
+cd rustwatch-v0.5.3
 ./rustwatch --version
-# rustwatch 0.5.2
+# rustwatch 0.5.3
 
 ./rustwatch --list-scanners
 # php
 # python
 # shell
 # elf
+# javascript
 ```
 
 ### Minimal configuration
@@ -204,12 +206,12 @@ Create `/etc/rustwatch.json` (protect it if it contains webhook secrets):
     {
       "path": "/var/www/example/uploads",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash", "js", "mjs", "cjs"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell", "elf"]
+      "scanners": ["php", "python", "shell", "elf", "javascript"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -257,18 +259,30 @@ tail -f /var/log/rustwatch/events.jsonl
 
 Use `"Authorization": "Basic <base64(user:password)>"` for Basic auth or `"X-API-Key": "..."` for API-key auth as required by your endpoint.
 
-### Optional ELF detection
+### Optional ELF and JavaScript detection
 
-ELF detection is opt-in and off by default:
+ELF and JavaScript detection are opt-in and off by default. Enable JavaScript with:
+
+```json
+"scanners": ["php", "python", "shell", "elf", "javascript"]
+```
+
+JavaScript code detection reports `javascript:code_detected`, likely obfuscation `javascript:obfuscated`, and raster image polyglots `javascript:image_polyglot`. Normal bundles can produce code alerts; start with upload directories.
+
+ELF detection is enabled with:
 
 ```json
 "scanners": ["php", "python", "shell", "elf"]
 ```
 
-Or select only ELF:
+Or select only one optional scanner:
 
 ```json
 "scanners": ["elf"]
+```
+
+```json
+"scanners": ["javascript"]
 ```
 
 ## 7. Running as a systemd service
@@ -378,13 +392,14 @@ All tests should pass with `0 failed`.
 ```bash
 cargo build --release --locked
 ./target/release/rustwatch --version
-# rustwatch 0.5.2
+# rustwatch 0.5.3
 
 ./target/release/rustwatch --list-scanners
 # php
 # python
 # shell
 # elf
+# javascript
 ```
 
 ### Step 6 — Basic runtime smoke test
@@ -432,9 +447,9 @@ Expected: the log contains a `filename_match` event and a `content_match` event 
 This runs formatting, Clippy, tests, and the locked release build, then creates under `dist/` (ignored by git):
 
 ```text
-dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu
-dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz
-dist/rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256
+dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu
+dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
+dist/rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
 ```
 
 The tarball contains both the compiled binary and the complete source tree so it can be copied to another machine and rebuilt.
@@ -443,12 +458,12 @@ The tarball contains both the compiled binary and the complete source tree so it
 
 ```bash
 cd dist
-sha256sum -c rustwatch-v0.5.2-x86_64-unknown-linux-gnu.sha256
+sha256sum -c rustwatch-v0.5.3-x86_64-unknown-linux-gnu.sha256
 
 rm -rf /tmp/rustwatch-rebuild
 mkdir -p /tmp/rustwatch-rebuild
-tar -xzf rustwatch-v0.5.2-x86_64-unknown-linux-gnu.tar.gz -C /tmp/rustwatch-rebuild
-cd /tmp/rustwatch-rebuild/rustwatch-v0.5.2
+tar -xzf rustwatch-v0.5.3-x86_64-unknown-linux-gnu.tar.gz -C /tmp/rustwatch-rebuild
+cd /tmp/rustwatch-rebuild/rustwatch-v0.5.3
 
 ./rustwatch --version
 cargo test --locked
@@ -456,7 +471,7 @@ cargo build --release --locked
 ./target/release/rustwatch --version
 ```
 
-Both `--version` calls should print `rustwatch 0.5.2`.
+Both `--version` calls should print `rustwatch 0.5.3`.
 
 ### Step 9 — Check inotify availability
 
@@ -486,7 +501,7 @@ Before relying on a build:
 - [ ] `cargo test --locked` passes
 - [ ] `cargo build --release --locked` passes
 - [ ] `./target/release/rustwatch --version` matches the expected version
-- [ ] `./target/release/rustwatch --list-scanners` lists `php`, `python`, `shell`, `elf`
+- [ ] `./target/release/rustwatch --list-scanners` lists `php`, `python`, `shell`, `elf`, `javascript`
 - [ ] `--check-config` accepts your config
 - [ ] A harmless marker test file produces expected `filename_match`/`content_match` records in JSONL
 - [ ] Webhook delivery is verified against your endpoint (or test receiver)
@@ -499,6 +514,7 @@ Before relying on a build:
 - **No content alerts:** check `inspect_new_file_contents` / `watch_modifications` + `inspect_modified_file_contents`, `scanners`, file size against `max_scan_bytes`, and whether the file is a symlink or unreadable.
 - **No webhook:** check stderr/journal for `rustwatch: webhook ...`; verify outbound HTTPS, `webhook_enabled: true`, correct URL, and for Discord set `webhook_format: "discord"`.
 - **ELF alerts missing:** `elf` is opt-in; add `"elf"` to `scanners` on the rule.
+- **JavaScript alerts missing:** `javascript` is opt-in; add `"javascript"` to `scanners` on the rule. Normal site bundles can produce code alerts, so review expected noise before enabling broadly.
 - **Large files not scanned:** increase `max_scan_bytes` (consider memory/IO impact); filename alerts still work.
 - **Coverage loss events:** review `docs/USAGE.md` coverage-loss runbook; keep watch roots stable during deployments and restart under supervision when a configured root is lost/replaced.
 - **inotify limits:** check `/proc/sys/fs/inotify/*` and raise limits with sysctl.

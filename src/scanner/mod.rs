@@ -1,6 +1,7 @@
 //! Content scanner trait, built-in registry, and scan helpers.
 
 pub mod elf;
+pub mod javascript;
 pub mod magic;
 pub mod php;
 pub mod python;
@@ -45,10 +46,17 @@ static PYTHON_SCANNER: python::PythonScanner = python::PythonScanner;
 static SHELL_SCANNER: shell::ShellScanner = shell::ShellScanner;
 // ELF is available by explicit selection.
 static ELF_SCANNER: elf::ElfScanner = elf::ElfScanner;
-// Keep the existing order and append ELF.
-static REGISTRY: [&'static dyn Scanner; 4] =
-    [&PHP_SCANNER, &PYTHON_SCANNER, &SHELL_SCANNER, &ELF_SCANNER];
-// Default scanner list keeps ELF opt-in when content inspection is enabled.
+// Optional JavaScript scanner.
+static JAVASCRIPT_SCANNER: javascript::JavaScriptScanner = javascript::JavaScriptScanner;
+// Preserve the existing CLI order and append optional scanners.
+static REGISTRY: [&'static dyn Scanner; 5] = [
+    &PHP_SCANNER,
+    &PYTHON_SCANNER,
+    &SHELL_SCANNER,
+    &ELF_SCANNER,
+    &JAVASCRIPT_SCANNER,
+];
+// Default scanner list keeps optional scanners opt-in when inspection is enabled.
 pub const DEFAULT_SCANNERS: &[&str] = &["php", "python", "shell"];
 
 // Return all registered scanner names.
@@ -127,12 +135,16 @@ mod tests {
 
     #[test]
     fn registry_lists_and_resolves_scanners() {
-        // Registry exposes all four scanners while defaults remain the original three.
-        assert_eq!(list_scanners(), vec!["php", "python", "shell", "elf"]);
+        // Registry exposes all five scanners while defaults remain the original three.
+        assert_eq!(
+            list_scanners(),
+            vec!["php", "python", "shell", "elf", "javascript"]
+        );
         assert!(is_known("php"));
         assert!(is_known("python"));
         assert!(is_known("shell"));
         assert!(is_known("elf"));
+        assert!(is_known("javascript"));
         assert!(!is_known("missing"));
         assert_eq!(default_scanner_names(), vec!["php", "python", "shell"]);
         let resolved = resolve(&[]).expect("default resolve");
@@ -141,6 +153,9 @@ mod tests {
         let elf_only = resolve(&["elf".to_string()]).expect("elf resolve");
         assert_eq!(elf_only.len(), 1);
         assert_eq!(elf_only[0].name(), "elf");
+        let js_only = resolve(&["javascript".to_string()]).expect("javascript resolve");
+        assert_eq!(js_only.len(), 1);
+        assert_eq!(js_only[0].name(), "javascript");
         assert!(resolve(&["missing".to_string()]).is_err());
     }
 

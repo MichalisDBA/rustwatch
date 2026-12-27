@@ -25,7 +25,7 @@ Unknown fields are rejected so typos are caught immediately.
 
       // Case-insensitive filename extensions to alert on.
       // Leading dot is ignored; inner extensions catch x.php.jpg too.
-      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash", "js", "mjs", "cjs"],
 
       // Case-insensitive exact filenames to alert on.
       "match_names": [".user.ini", ".htaccess"],
@@ -51,8 +51,8 @@ Unknown fields are rejected so typos are caught immediately.
 
       // Content scanners to run when content inspection is enabled.
       // Optional; defaults to ["php", "python", "shell"] when omitted or empty.
-      // Add "elf" explicitly to opt in to ELF signature alerts.
-      "scanners": ["php", "python", "shell", "elf"]
+      // Add "elf" and/or "javascript" explicitly to opt in to those scanners.
+      "scanners": ["php", "python", "shell", "elf", "javascript"]
     }
   ],
 
@@ -142,7 +142,7 @@ Controls **content scanning of modified existing files**:
 | `watch[].inspect_new_file_contents` | boolean | No | `false` | Content-scan newly created files at initial close and moved-in files per policy matrix, regardless of extension |
 | `watch[].watch_modifications` | boolean | No | `false` | Emit events for in-place modifications of existing files |
 | `watch[].inspect_modified_file_contents` | boolean | No | `false` | Content-scan modified existing files; requires `watch_modifications: true` |
-| `watch[].scanners` | string[] | No | `["php", "python", "shell"]` when content scanning enabled | Content scanner names: `php`, `python`, `shell`, `elf` (ELF is opt-in); unknown names fail validation |
+| `watch[].scanners` | string[] | No | `["php", "python", "shell"]` when content scanning enabled | Content scanner names: `php`, `python`, `shell`, `elf`, `javascript` (ELF and JavaScript are opt-in); unknown names fail validation |
 | `log_file` | string | Yes | — | Append-only JSONL log path |
 | `webhook_enabled` | boolean | No | `true` | Enable/disable webhook delivery; `false` forces log-only mode |
 | `webhook_url` | string | No | — | Generic HTTP(S) webhook URL for JSON POST alerts |
@@ -165,7 +165,7 @@ Controls **content scanning of modified existing files**:
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell", "elf"]
+      "scanners": ["php", "python", "shell", "elf", "javascript"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
@@ -206,7 +206,7 @@ Controls **content scanning of modified existing files**:
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell", "elf"]
+      "scanners": ["php", "python", "shell", "elf", "javascript"]
     },
     {
       "path": "/path/to/static-assets",
@@ -240,7 +240,7 @@ Controls **content scanning of modified existing files**:
 
 ## Built-in content scanners
 
-All scanners run only when content inspection is enabled, read only files at most `max_scan_bytes`, and use static byte heuristics (no execution, no payload decoding, no external tools). Findings are prefixed with the scanner name, e.g. `php:php_open_tag`, `python:python_obfuscated`, `shell:dangerous_shell_token:dev_tcp`, `elf:binary_detected`. The default scanner list stays `php`, `python`, and `shell`; `elf` is opt-in.
+All scanners run only when content inspection is enabled, read only files at most `max_scan_bytes`, and use static byte heuristics (no execution, no payload decoding, no external tools). Findings are prefixed with the scanner name, e.g. `php:php_open_tag`, `python:python_obfuscated`, `shell:dangerous_shell_token:dev_tcp`, `elf:binary_detected`, `javascript:code_detected`. The default scanner list stays `php`, `python`, and `shell`; `elf` and `javascript` are opt-in.
 
 ### `php`
 
@@ -273,6 +273,15 @@ All scanners run only when content inspection is enabled, read only files at mos
 - Detection depends only on the inspected bytes, not filename, extension, architecture/class byte, or execute permission; it applies to executables, shared libraries, extensionless files, and ELF-prefixed content inside other names.
 - Signature match only: ELF object files, core dumps, or truncated headers can also match; it does not establish malicious intent or successful execution. File size limits and content-scan policy switches apply normally.
 
+### `javascript`
+
+- Optional opt-in scanner: detects JavaScript code and likely obfuscation in inspected bytes regardless of filename or extension.
+- Reasons (each once, in this order):
+  - `javascript:code_detected` — ordinary or minified JavaScript evidence such as distinctive calls (`console.log`, `document.querySelector`, `window.addEventListener` and similar), `const`/`let`/`var` declarations with values, arrow/named/IIFE functions, module syntax (`import`/`export`/`module.exports`/Node shebang), or inline HTML/SVG `<script>` bodies and event attributes. Comments, quoted prose, JSON values, and data-only script blocks are ignored.
+  - `javascript:obfuscated` — likely obfuscation: `eval`/`Function` with a direct nested decoder (`atob`, `String.fromCharCode`, `decodeURIComponent`, `unescape`), escaped strings with at least four `\xNN`/`\uNNNN` escapes under `eval`/`Function` with separate JS evidence, or repeated `_0x` hex identifiers with a string-array declaration and indexed reads. Obfuscation heuristics stay within local windows and do not establish malicious intent.
+  - `javascript:image_polyglot` — JavaScript code found inside a recognized raster image signature.
+- Detection is static and bounded; it never executes or decodes JavaScript. Normal third-party bundles may produce `code_detected` alerts; start with upload directories and review expected noise before enabling on broad static-asset trees.
+
 ### Magic types
 
 `magic` is one of the known signatures (`jpeg`, `png`, `gif`, `webp`, `bmp`, `tiff`, `heic`, `pdf`, `elf`, `zip`), `php` when PHP markers are present, `text` for printable text, otherwise `unknown`. HEIC/HEIF requires a valid `ftyp` image brand (`heic`, `heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, `msf1`); generic `isom` containers stay `unknown`.
@@ -282,14 +291,14 @@ Heuristics can produce false positives/negatives; tune on your data and keep def
 ### Performance notes
 
 - Content scanners run once per completed new/moved-in/modified file only when enabled; no startup or periodic full scans.
-- Input reads are bounded by `max_scan_bytes` (plus one sentinel byte); Python and shell scanners each allocate a lowercase ASCII scratch copy of the bounded input sequentially, so peak memory includes the input plus one scratch buffer. Matching passes are linear; no external processes or decoders are invoked.
+- Input reads are bounded by `max_scan_bytes` (plus one sentinel byte); Python and shell scanners each allocate a lowercase ASCII scratch copy of the bounded input sequentially, and the JavaScript scanner allocates a bounded mask buffer, so peak memory includes the input plus scratch space. Matching passes are linear/bounded; binary files are scanned as printable fragments; no external processes or decoders are invoked.
 - Modified-file scanning is opt-in (`watch_modifications: true` + `inspect_modified_file_contents: true`); for high-churn directories keep `inspect_modified_file_contents: false` for filename-only alerts or lower `max_scan_bytes`.
 
 ## Events generated
 
 - `filename_match` — a created/moved-in filename matched `match_extensions` or `match_names`.
 - `file_modified` — an existing file was modified (close-after-write) and its filename matched `match_extensions`/`match_names` (requires `watch_modifications: true`).
-- `content_match` — a scanner found PHP/Python/shell/polyglot evidence or an optional ELF finding (`elf:binary_detected`, `magic: "elf"`) during content inspection of a new, moved-in, or modified file.
+- `content_match` — a scanner found PHP/Python/shell/polyglot evidence, an optional ELF finding (`elf:binary_detected`, `magic: "elf"`), or optional JavaScript code/obfuscation findings (`javascript:code_detected`, `javascript:obfuscated`, `javascript:image_polyglot`) during content inspection of a new, moved-in, or modified file.
 - `coverage_lost` — watch coverage degraded (`inotify_queue_overflow`, `watch_invalidated`, `directory_unreadable`, `directory_entry_unreadable`, `directory_watch_failed`, `root_moved`, `root_lost`, `root_lookup_failed`, `pending_entries_expired`, `pending_limit_reached`, `pending_limit_recovered:<count>`, `deferred_events_dropped`). Global events (`inotify_queue_overflow`, `pending_entries_expired`, `deferred_events_dropped`, recovery) use an empty `path`; root/subtree events carry the affected path. Loss of a configured watch root (or a root lookup failure) terminates with an error so a supervisor can restart it; the pending expiry summary is emitted once per nonempty sweep even when no entry is inserted.
 - When a path contains non-UTF-8 bytes, events also include `path_bytes_hex` with the raw Unix path bytes (ordinary UTF-8 paths omit the field).
 

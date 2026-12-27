@@ -313,6 +313,31 @@ mod tests {
             .expect("content")
             .contains("elf:binary_detected"));
 
+        // Generic and Discord formats both preserve JavaScript reasons too.
+        let js_event = new_event(
+            "content_match",
+            "/tmp/app.js",
+            vec![
+                "javascript:code_detected".into(),
+                "javascript:obfuscated".into(),
+            ],
+            Some(24),
+            None,
+            Some("text".into()),
+        );
+        let js_generic: serde_json::Value =
+            serde_json::from_str(&payload_for_format(WebhookFormat::Generic, &js_event).unwrap())
+                .unwrap();
+        assert_eq!(js_generic["reasons"][0], "javascript:code_detected");
+        assert_eq!(js_generic["reasons"][1], "javascript:obfuscated");
+        let js_discord: serde_json::Value =
+            serde_json::from_str(&payload_for_format(WebhookFormat::Discord, &js_event).unwrap())
+                .unwrap();
+        assert!(js_discord["content"]
+            .as_str()
+            .expect("content")
+            .contains("javascript:obfuscated"));
+
         // Generic payload remains the unchanged raw event JSON.
         let generic = payload_for_format(WebhookFormat::Generic, &event).expect("generic json");
         let generic_parsed: serde_json::Value = serde_json::from_str(&generic).expect("parse");

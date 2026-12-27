@@ -3,12 +3,12 @@
     {
       "path": "/path/to/directory",
       "recursive": true,
-      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash"],
+      "match_extensions": ["php", "phtml", "phar", "inc", "py", "pyw", "sh", "bash", "js", "mjs", "cjs"],
       "match_names": [".user.ini", ".htaccess"],
       "inspect_new_file_contents": true,
       "watch_modifications": true,
       "inspect_modified_file_contents": true,
-      "scanners": ["php", "python", "shell", "elf"]
+      "scanners": ["php", "python", "shell", "elf", "javascript"]
     }
   ],
   "log_file": "/var/log/rustwatch/events.jsonl",
